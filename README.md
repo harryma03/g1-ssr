@@ -1,11 +1,57 @@
-# InstinctMJ · SuperMimic
+# G1 双向台阶 SSR
 
 [![mjlab](https://img.shields.io/badge/framework-mjlab-4C7AF2.svg)](https://github.com/mujocolab/mjlab)
 [![MuJoCo Warp](https://img.shields.io/badge/simulator-MuJoCo%20Warp-silver.svg)](https://github.com/google-deepmind/mujoco_warp)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://docs.python.org/3/)
 [![instinct_rl](https://img.shields.io/badge/training-instinct__rl-brightgreen.svg)](https://github.com/project-instinct/instinct_rl)
 
-This branch trains the G1 perceptive shadowing parkour policy (`Instinct-Perceptive-Shadowing-G1-*`, depth camera) with
+本仓库的双向台阶 SSR 任务面向 Unitree G1，使用原版 SSR 权重初始化，训练前进、暂停和后退。课程、权重迁移和 Sim2Sim 导出见 [双向 SSR 文档](docs/STAIRS_SSR_BIDIRECTIONAL.md)。
+
+## 环境配置
+
+在 Linux x86_64 上使用 Git、uv、Python 3.11 和可用的 NVIDIA GPU。以下命令在仓库根目录执行。首次安装时检出同级的 `mjlab 1.6.0`：
+
+```bash
+git clone https://github.com/mujocolab/mjlab.git ../mjlab
+git -C ../mjlab checkout 8bb2bc9e187797689ec82c78c35019afd2fd0376
+```
+
+如果同级仓库已检出到该提交，可跳过这一步。`uv run --locked --python 3.11` 会根据 `uv.lock` 自动创建或同步项目的 `.venv`，并安装同级目录的 `mjlab` 和锁定 Git 提交的 `instinct_rl`。
+
+```bash
+nvidia-smi
+uv run --locked --python 3.11 python -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"; print(torch.cuda.get_device_name(0))'
+```
+
+## 训练双向 SSR
+
+把 `/path/to/ssr.pt` 换成已有的原版 SSR 训练 checkpoint（`g1-stairs-ssr-v1`）。先用 16 个环境跑 2 次迭代，检查权重迁移、采样和优化是否跑通：
+
+```bash
+MUJOCO_GL=egl uv run --locked --python 3.11 \
+  python scripts/stairs/train_bidirectional_ssr.py \
+  --checkpoint /path/to/ssr.pt \
+  --num-envs 16 \
+  --max-iterations 2 \
+  --device cuda:0
+```
+
+正式训练可将参数调整为 `--num-envs 1024 --max-iterations 10000`，并按显存调整环境数。日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。续训时把 `--checkpoint` 换成运行目录的 `last.pt`，此时 `--max-iterations` 表示累计目标迭代数。
+
+## 播放双向 SSR
+
+将下方路径换成双向训练输出的 `last.pt`。在图形桌面运行，可用手柄输入前进、停止和后退指令，地图窗口显示预测和仿真真值：
+
+```bash
+uv run --locked --python 3.11 python scripts/stairs/play_ssr.py \
+  --task Instinct-stairs-Bidirectional-SSR-G1-Play-v0 \
+  --checkpoint-file /path/to/run/last.pt \
+  --viewer native --gamepad --map-window
+```
+
+## SuperMimic
+
+InstinctMJ also supports the G1 perceptive shadowing parkour policy (`Instinct-Perceptive-Shadowing-G1-*`, depth camera) with
 **SuperMimic**: the simulator only collects data, one differentiable world model predicts the robot state and the visual latent of
 the policy's depth encoder, and the policy is trained by backpropagation through 32-step imagined rollouts. No PPO. InstinctMJ is
 the `mjlab` port of [InstinctLab](https://github.com/project-instinct/InstinctLab) ([Project-Instinct](https://project-instinct.github.io/)).
@@ -19,18 +65,7 @@ step, jump-sit, roll vault) after 8000 iterations (3.2 h). Method, results and c
 The same method also trains the goal-reaching parkour policy (`Instinct-Parkour-Target-Amp-SuperMimic-G1-*`: depth camera,
 target point, AMP style reward): terrain curriculum level about 6 (of 0–9), and about 90% of the 20 s episodes end without a fall after 8.4 h.
 
-## Installation
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh   # if uv is not installed
-uv sync
-```
-
-- Python 3.10–3.13, Linux x86_64.
-- `mjlab 1.6.0` must be next to this directory as `../mjlab` (installed editable from that path).
-- `instinct_rl 1.0.2` is installed from the commit recorded in `uv.lock`.
-
-## Data and weights
+### Data and weights
 
 Download from the [SuperMimic release](https://github.com/project-instinct/InstinctMJ/releases/latest):
 
@@ -38,7 +73,7 @@ Download from the [SuperMimic release](https://github.com/project-instinct/Insti
   `src/instinct_mj/tasks/shadowing/perceptive/config/g1/perceptive_shadowing_cfg.py`).
 - The trained policy checkpoint, its ONNX export and the world-model state (to resume training).
 
-## Usage
+### Usage
 
 ```bash
 # train
@@ -79,7 +114,6 @@ pin is frozen across `X` resets). `--terrain-type` accepts a sub-terrain name (u
 5:pyramid_stairs_inv, 6:pyramid_stairs_inv_high, 7:boxes, 8:mesh_boxes, 9:hf_pyramid_slope_inv`.
 `--terrain-level` is a row index, so with the default 4 rows only 0..3 exist; pass `--terrain-rows 10`
 to reach the harder stair levels of the training terrain (bigger build, more memory).
-```
 
 Runs are written to `logs/instinct_rl/g1_parkour_supermimic/`.
 
