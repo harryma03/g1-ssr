@@ -57,6 +57,7 @@ class StairsSSREnv(InstinctRlEnv):
         payload["terminated"] = terminated
         payload["truncated"] = truncated
         payload["episode_length"] = self.episode_length_buf.clone()
+        self.capture_terminal(payload)
         extras = dict(extras)
         # Independent tread-advance counter for the curriculum (see mdp.update_tread_advance).
         try:
@@ -126,3 +127,18 @@ class StairsSSREnv(InstinctRlEnv):
             extras["ssr_episode_log"] = dict(reset_extras.get("log", {}))
         extras["ssr_terminal"] = payload
         return obs, reward, terminated, truncated, extras
+
+    def capture_terminal(self, payload):
+        pass
+
+
+class BidirectionalStairsSSREnv(StairsSSREnv):
+    ssr_bidirectional = True
+
+    def capture_terminal(self, payload):
+        command = self.command_manager.get_term("base_velocity")
+        if getattr(command, "curriculum", None) is None:
+            return
+        for name in ("phase", "progress", "furthest", "lateral", "difficulty", "steps",
+                     "treads_out", "treads_back", "edge_direction", "forward_only"):
+            payload["route_" + name] = getattr(command, name).clone()

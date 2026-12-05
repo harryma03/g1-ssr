@@ -22,7 +22,7 @@ def mlp(ni, hidden, no, activation=nn.ELU):
 
 
 class Perception(nn.Module):
-    def __init__(self, mirror):
+    def __init__(self, mirror, hidden_dim=256, rear_dim=0, rear_shape=(19, 11)):
         super().__init__()
         pi = torch.cat([mirror.proprio_index + k * 96 for k in range(8)])
         ps = mirror.proprio_sign.repeat(8)
@@ -37,8 +37,16 @@ class Perception(nn.Module):
             nn.ELU(),
             nn.Flatten(),
         )
-        self.gru = EquivariantGRU(256)
-        self.fusion = equivariant_mlp(256, (512, 256, 128), 48)
+        self.hidden_dim = hidden_dim
+        self.gru = EquivariantGRU(hidden_dim, input_size=256)
+        self.fusion = equivariant_mlp(hidden_dim, (512, 256, 128), 48)
+        if rear_dim:
+            self.rear_head = EquivariantLinear(hidden_dim, rear_dim)
+            rear_index = torch.arange(rear_shape[0] * rear_shape[1]).reshape(rear_shape)
+            self.rear_decoder = equivariant_mlp(
+                rear_dim, (128, 256), rear_index.numel(),
+                output_index=rear_index.flip(-1).flatten(),
+            )
         self.foot_head = EquivariantLinear(48, 16)
         self.base_head = EquivariantLinear(48, 16)
         self.mean_head = EquivariantLinear(48, 16)
@@ -108,7 +116,7 @@ class Perception(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, initial_std=0.6, num_experts: int = 2):
+    def __init__(self, initial_std=0.6, num_experts: int = 2, rear_dim=0):
         super().__init__()
         # 2 experts (user directive 2026-11-17; the paper's Table 8 uses 5). Fewer experts mean the
         # gate has to commit earlier instead of leaving one expert with ~63% of the weight.
@@ -120,8 +128,20 @@ class ActorCritic(nn.Module):
         self.log_std = nn.Parameter(
             torch.full((29,), float(torch.tensor(initial_std).log()))
         )
+        if rear_dim:
+            self.residual = mlp(147 + rear_dim, (256, 128), 29)
+            nn.init.zeros_(self.residual[-1].weight)
+            nn.init.zeros_(self.residual[-1].bias)
 
     def forward(self, x):
+        original = x[..., :147]
+        mean = self.forward_original(original)
+        if hasattr(self, "residual"):
+            gate = (-original[..., 6:7] / 0.15).clamp(0, 1)
+            mean = mean + gate * self.residual(x)
+        return mean
+
+    def forward_original(self, x):
         weights = self.gate(x).softmax(-1)
         means = torch.stack([expert(x) for expert in self.experts], -2)
         return (means * weights[..., None]).sum(-2)

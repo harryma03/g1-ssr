@@ -66,11 +66,13 @@ class Mirror(nn.Module):
         return torch.cat([torch.cat((c[..., 8:], c[..., :8]), -1) for c in chunks], -1)
 
     def actor(self, x):
+        rear = x[..., 147:]
         return torch.cat(
             (
                 self.proprio(x[..., :96]),
                 self.latent(x[..., 96:144]),
-                self.polar(x[..., 144:]),
+                self.polar(x[..., 144:147]),
+                rear[..., swap_index(rear.shape[-1]).to(x.device)],
             ),
             -1,
         )
@@ -173,10 +175,10 @@ def paired_concat(x, y):
 
 
 class EquivariantGRU(nn.Module):
-    def __init__(self, size=256):
+    def __init__(self, size=256, input_size=None):
         super().__init__()
         gates = torch.cat([swap_index(size) + k * size for k in range(3)])
-        self.x_proj = EquivariantLinear(size, 3 * size, output_index=gates)
+        self.x_proj = EquivariantLinear(input_size or size, 3 * size, output_index=gates)
         self.h_proj = EquivariantLinear(size, 3 * size, output_index=gates)
 
     def forward(self, x, h):

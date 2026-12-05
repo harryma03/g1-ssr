@@ -212,8 +212,9 @@ def _override_env_cfg(env_cfg, args, backend: str, cfg) -> None:
     commands = getattr(env_cfg, "commands", None)
     cmd_cfg = commands.get("base_velocity") if isinstance(commands, dict) else None
     if cmd_cfg is not None and hasattr(cmd_cfg, "min_lin_x") and hasattr(cmd_cfg, "ranges"):
-        cmd_cfg.min_lin_x = float(args.teleop_min_lin_x)
-        cmd_cfg.ranges.lin_vel_x = (0.0, float(args.gamepad_max_lin_x))
+        bidirectional = getattr(cmd_cfg, "allow_backward", False)
+        cmd_cfg.min_lin_x = 0.0 if bidirectional else float(args.teleop_min_lin_x)
+        cmd_cfg.ranges.lin_vel_x = (-0.35 if bidirectional else 0.0, float(args.gamepad_max_lin_x))
         cmd_cfg.ranges.ang_vel_z = (-float(args.gamepad_max_yaw), float(args.gamepad_max_yaw))
         print(
             f"[play-ssr] teleop command: vx {cmd_cfg.ranges.lin_vel_x} m/s (floor {cmd_cfg.min_lin_x}), "
@@ -272,7 +273,14 @@ def _build_policy(args, vec_env, device):
     if runner_cls is None:
         raise SystemExit("[play-ssr] the task has no runner_entry_point; cannot rebuild the SSR networks")
     # ``log_dir=None`` -> ``StairsSSRRunner.load`` restores weights only (no optimizers/curriculum).
-    runner = runner_cls(vec_env, agent_cfg.to_dict(), log_dir=None, device=device)
+    train_cfg = agent_cfg.to_dict()
+    if args.bidirectional:
+        import torch
+
+        state = torch.load(args.checkpoint_file, map_location="cpu", weights_only=True)
+        train_cfg["ssr"] = state["ssr_config"]
+        del state
+    runner = runner_cls(vec_env, train_cfg, log_dir=None, device=device)
     runner.load(args.checkpoint_file)
     print(
         f"[play-ssr] loaded {args.checkpoint_file} "
@@ -450,7 +458,8 @@ class SSRHeightmapViz:
         self.save_path = save_path
         self.alg = runner.alg
         self.perception = runner.alg.perception
-        self.hidden = torch.zeros(env.num_envs, 256, device=device)
+        self.hidden = torch.zeros(env.num_envs, self.perception.hidden_dim, device=device)
+        self.rear_shape = getattr(self.alg.cfg, "rear_map_shape", None)
         self.step_count = 0
         self.saved = False
         self.hb_order = torch.argsort(torch.arange(180).reshape(18, 10).flip(-1).flatten())
@@ -499,10 +508,10 @@ class SSRHeightmapViz:
         if self._broken:
             return
         self.step_count += 1
-        if self.step_count % self.every:
-            return
         try:
-            self._update(obs)
+            prediction = self._predict(obs)
+            if self.step_count % self.every == 0:
+                self._update(prediction)
         except Exception as exc:  # noqa: BLE001 - drawing is optional, the rollout is not
             self._broken = True
             print(
@@ -511,9 +520,9 @@ class SSRHeightmapViz:
                 flush=True,
             )
 
-    def _update(self, obs) -> None:
+    def _update(self, prediction) -> None:
         np = self.np
-        hb_pred, hf_pred = self._predict(obs)
+        hb_pred, hf_pred = prediction
         state = self.env.ssr_state()
         hb_gt = state["hb"].reshape(-1, 18, 10)
         hf_gt = state["hf"].reshape(-1, 2, 10, 5)
@@ -526,7 +535,19 @@ class SSRHeightmapViz:
         hf_g2 = np.concatenate([hf_g[0], hf_g[1]], axis=1)
         self._store_cloud(hb_pred, hf_pred, hb_gt, hf_gt, state)
         if self.window or self.save_path:
-            self._render(hb_p, hb_g, hf_p2, hf_g2)
+            rear = None
+            if self.rear_shape:
+                import torch
+                from instinct_mj.rl.stairs_ssr.terrain import geometry
+
+                with torch.no_grad():
+                    r = self.perception.rear_decoder(self.perception.rear_head(self.hidden[:1]))
+                    g, valid, _ = geometry(self.env).rear_labels(
+                        state["root"][:1], state["yaw"][:1], self.rear_shape
+                    )
+                    rear = (r.reshape(self.rear_shape).cpu().numpy(),
+                            g.masked_fill(~valid, torch.nan).reshape(self.rear_shape).cpu().numpy())
+            self._render(hb_p, hb_g, hf_p2, hf_g2, rear)
 
 
     # ---------------------------------------------------------------- 3D point clouds
@@ -615,7 +636,8 @@ class SSRHeightmapViz:
         import matplotlib.pyplot as plt
 
         self.plt = plt
-        self.fig, axes = plt.subplots(2, 3, figsize=(11.0, 6.4))
+        self.fig, axes = plt.subplots(3 if self.rear_shape else 2, 3,
+                                      figsize=(11.0, 9.0 if self.rear_shape else 6.4))
         self.fig.suptitle(
             "SSR predicted heightmaps | privileged ground truth | error   "
             "(row 1: Hb 18x10 root frame, row 2: Hf left|right foot frame)"
@@ -636,10 +658,15 @@ class SSRHeightmapViz:
             self.fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02)
             self.images[key] = im
         self.axes = axes
+        if self.rear_shape:
+            for ax, key in zip(axes[2], ("rear_p", "rear_g", "rear_e")):
+                im = ax.imshow(self.np.zeros(self.rear_shape), origin="lower", aspect="auto")
+                self.fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02)
+                self.images[key] = im
         self.plt.ion()
         self.plt.show(block=False)
 
-    def _render(self, hb_p, hb_g, hf_p, hf_g) -> None:
+    def _render(self, hb_p, hb_g, hf_p, hf_g, rear=None) -> None:
         np = self.np
         if not (self.window or self.save_path):
             return
@@ -652,6 +679,10 @@ class SSRHeightmapViz:
             ("hf_g", hf_g, "Hf ground truth (L|R)"),
             ("hf_e", np.abs(hf_p - hf_g), "|Hf error|"),
         )
+        if rear is not None:
+            pred, truth = rear
+            panels += (("rear_p", pred, "Rear prediction"), ("rear_g", truth, "Rear ground truth"),
+                       ("rear_e", np.abs(pred - truth), "|Rear error|"))
         for key, data, title in panels:
             im = self.images[key]
             im.set_data(data)
@@ -762,12 +793,15 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.isfile(checkpoint):
         raise SystemExit(f"[play-ssr] checkpoint not found: {checkpoint}")
     fmt = _checkpoint_format(checkpoint)
-    if fmt != CHECKPOINT_FORMAT:
+    args.bidirectional = fmt == "g1-stairs-ssr-bidirectional-v1"
+    if fmt != CHECKPOINT_FORMAT and not args.bidirectional:
         raise SystemExit(
             f"[play-ssr] {checkpoint} is not an SSR checkpoint (format={fmt!r}, expected {CHECKPOINT_FORMAT!r}).\n"
             "  SuperMimic runs -> scripts/stairs/play_stairs.py; TR-Net PPO runs -> `instinct-play`."
         )
     args.checkpoint_file = checkpoint
+    if args.bidirectional and args.task == DEFAULT_TASK:
+        args.task = "Instinct-stairs-Bidirectional-SSR-G1-Play-v0"
 
     from mjlab.utils.torch import configure_torch_backends
     from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer

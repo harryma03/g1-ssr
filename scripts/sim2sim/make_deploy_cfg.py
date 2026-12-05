@@ -131,7 +131,8 @@ def build(run_dir: str, mjcf: str) -> dict:
             limits[key] = max(limits.get(key, 0.0), abs(lo), abs(hi))
 
     return {
-        "format": "g1-stairs-ssr-deploy-v1",
+        "format": ("g1-stairs-ssr-bidirectional-deploy-v1"
+                   if "rear_map_shape" in contract else "g1-stairs-ssr-deploy-v1"),
         "run_dir": os.path.abspath(run_dir),
         "policy": "ssr_policy.onnx",
         "mjcf": os.path.abspath(mjcf),
@@ -153,7 +154,7 @@ def build(run_dir: str, mjcf: str) -> dict:
         },
         "depth": _camera_cfg(env_cfg, contract),
         "obs": {"dim": 2064, "proprio": 768, "depth": 1296, "history": 8, "order": "oldest_to_newest"},
-        "hidden_size": 256,
+        "hidden_size": int(contract.get("hidden_dim", 256)),
         "notes": [
             "joint order = MJCF tree order of the training model (no sign flips); a real G1 needs the "
             "DDS joint_ids_map/joint_signs from the parkour deploy.yaml",

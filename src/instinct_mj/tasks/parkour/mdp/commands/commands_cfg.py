@@ -105,6 +105,7 @@ class TeleopVelocityCommandCfg(PoseVelocityCommandCfg):
     """
 
     class_type: type = TeleopVelocityCommand
+    allow_backward: bool = False
 
     stand_deadband: float = 0.05
     """Stick magnitudes below this (m/s for linear, rad/s for yaw) publish zero.

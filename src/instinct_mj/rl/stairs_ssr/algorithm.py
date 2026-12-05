@@ -1,21 +1,37 @@
 """PPO over frozen rollout latents; independent prediction, contact and AMP updates."""
 
+from __future__ import annotations
+
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
-from .config import SSRConfig
 from .networks import ActorCritic, FootholdModel, MultiDiscriminator, Perception
 from .symmetry import Mirror
 
+if TYPE_CHECKING:
+    from .config import SSRConfig
 
-def gae(reward, value, next_value, terminated, done, gamma=0.99, lam=0.95):
+
+def gae(reward, value, next_value, terminated, done, gamma=0.99, lam=0.95, style_mask=None,
+        next_style_mask=None):
     advantage = torch.zeros_like(reward)
     last = torch.zeros_like(reward[0])
+    style_last = torch.zeros_like(last[:, -1])
     for t in reversed(range(len(reward))):
         delta = reward[t] + gamma * next_value[t] * (~terminated[t, :, None]) - value[t]
         last = delta + gamma * lam * (~done[t, :, None]) * last
+        if style_mask is not None:
+            style_delta = reward[t, :, -1] - value[t, :, -1]
+            style_bootstrap = next_style_mask[t] & ~terminated[t]
+            style_delta = style_delta + gamma * next_value[t, :, -1] * style_bootstrap
+            continuation = style_bootstrap & ~done[t]
+            last[:, -1] = style_mask[t] * (
+                style_delta + gamma * lam * continuation * style_last
+            )
+            style_last = last[:, -1]
         advantage[t] = last
     return advantage, advantage + value
 
@@ -24,9 +40,13 @@ class SSRAlgorithm:
     def __init__(self, joint_names, cfg: SSRConfig, device):
         self.cfg, self.device = cfg, torch.device(device)
         self.mirror = Mirror(joint_names).to(device)
-        self.perception = Perception(self.mirror).to(device)
+        rear_dim = getattr(cfg, "rear_latent_dim", 0)
+        self.perception = Perception(
+            self.mirror, getattr(cfg, "gru_hidden_dim", 256), rear_dim,
+            getattr(cfg, "rear_map_shape", (19, 11)),
+        ).to(device)
         self.actor_critic = ActorCritic(
-            cfg.initial_std, num_experts=cfg.moe_num_experts
+            cfg.initial_std, num_experts=cfg.moe_num_experts, rear_dim=rear_dim
         ).to(device)
         self.foothold = FootholdModel(
             cfg.foothold_sigma_min, cfg.foothold_sigma_max
@@ -79,7 +99,10 @@ class SSRAlgorithm:
     def encode(self, obs, hidden):
         history, depth = self.inputs(obs)
         z, v, h, _ = self.perception(history, depth, hidden)
-        return torch.cat((history[:, -1], z, v), -1), h
+        features = [history[:, -1], z, v]
+        if hasattr(self.perception, "rear_head"):
+            features.append(self.perception.rear_head(h))
+        return torch.cat(features, -1), h
 
     def _step(self, loss, key, module):
         # A single non-finite minibatch used to kill the whole run (observed twice: v19 at ~2470 and
@@ -122,6 +145,8 @@ class SSRAlgorithm:
             batch["done"],
             cfg.gamma,
             cfg.gae_lambda,
+            batch.get("style_mask"),
+            batch.get("next_style_mask"),
         )
         madv, mret = gae(
             batch["reward"],
@@ -131,6 +156,8 @@ class SSRAlgorithm:
             batch["done"],
             cfg.gamma,
             cfg.gae_lambda,
+            batch.get("style_mask"),
+            batch.get("next_style_mask"),
         )
         flatten = lambda x: x.flatten(0, 1)
         x = flatten(batch["actor"])
@@ -143,9 +170,17 @@ class SSRAlgorithm:
         values = torch.cat((flatten(batch["value"]), flatten(batch["mirror_value"])))
         advantages = torch.cat((flatten(adv), flatten(madv)))
         # Per-channel advantage normalization precedes the SSR weighted surrogate.
+        raw_style = advantages[:, -1].clone() if "style_mask" in batch else None
         advantages = (advantages - advantages.mean(0)) / (
             advantages.std(0, unbiased=False) + 1e-8
         )
+        style_mask = None
+        if raw_style is not None:
+            style_mask = flatten(batch["style_mask"]).repeat(2)
+            count = style_mask.sum().clamp_min(1)
+            centered = raw_style - (raw_style * style_mask).sum() / count
+            std = ((centered.square() * style_mask).sum() / count).sqrt()
+            advantages[:, -1] = centered * style_mask / (std + 1e-8)
         # 2026-11-19 18:45: the style channel gets a warm-up schedule (``style_scale`` set by the runner).
         # When a run resumes from a checkpoint whose AMP feature layout differs (v43 = 117 dims, now 138),
         # the discriminators are RE-INITIALISED. A fresh discriminator returns ~0.5 for every state, so the
@@ -168,20 +203,29 @@ class SSRAlgorithm:
         n = len(obs)
         size = math.ceil(n / cfg.mini_batches)
         stats = []
+        backward_losses = []
         for _ in range(cfg.epochs):
             for ids in torch.randperm(n, device=self.device).split(size):
                 dist = self.actor_critic.distribution(obs[ids])
                 logp = dist.log_prob(actions[ids]).sum(-1)
                 ratio = (logp - old_logp[ids]).exp()
-                policy = -torch.minimum(
+                surrogate = -torch.minimum(
                     ratio * weighted[ids],
                     ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * weighted[ids],
-                ).mean()
+                )
+                policy = surrogate.mean()
                 value = self.actor_critic.value(states[ids])
                 vclip = values[ids] + (value - values[ids]).clamp(-cfg.clip, cfg.clip)
-                vloss = torch.maximum(
+                value_error = torch.maximum(
                     (value - returns[ids]).square(), (vclip - returns[ids]).square()
-                ).mean()
+                )
+                if style_mask is not None:
+                    mask = torch.stack((torch.ones_like(style_mask[ids]),
+                                        torch.ones_like(style_mask[ids]), style_mask[ids]), -1)
+                    value_error = value_error * mask
+                    backward = obs[ids, 6] < 0
+                    backward_losses.append((surrogate.detach() * backward).sum())
+                vloss = value_error.mean()
                 entropy = dist.entropy().sum(-1).mean()
                 loss = policy + cfg.value_coef * vloss - cfg.entropy_coef * entropy
                 with torch.no_grad():
@@ -242,9 +286,12 @@ class SSRAlgorithm:
             else:
                 lr = min(cfg.learning_rate, lr * 1.02)
             for g in self.optimizers["ppo"].param_groups:
-                g["lr"] = lr
+                g["lr"] = lr * g.get("lr_scale", 1.0)
             self._kl_accum = []
         metrics["PPO/lr"] = self.optimizers["ppo"].param_groups[0]["lr"]
+        if backward_losses:
+            count = 2 * cfg.epochs * (x[:, 6] < 0).sum().clamp_min(1)
+            metrics["Loss/backward_policy"] = (torch.stack(backward_losses).sum() / count).item()
         return metrics
 
     def update_prediction(self, batch):
@@ -259,14 +306,21 @@ class SSRAlgorithm:
                 zs = []
                 vs = []
                 lvs = []
+                rear_maps = []
+                teacher_actions = []
                 for k in range(t):
                     if k:
-                        h = h * (~batch["done"][k - 1, ids, None])
+                        h = h.masked_fill(batch["done"][k - 1, ids, None], 0)
                     hist, depth = self.inputs(batch["observation"][k, ids].float())
                     z, v, h, lv = self.perception(hist, depth, h)
                     zs.append(z)
                     vs.append(v)
                     lvs.append(lv)
+                    if "rear" in batch:
+                        rear_maps.append(self.perception.rear_decoder(self.perception.rear_head(h)))
+                        teacher_actions.append(self.actor_critic.forward_original(
+                            torch.cat((hist[:, -1], z, v), -1)
+                        ))
                 target = {
                     key: batch[key][:, ids]
                     for key in (
@@ -282,7 +336,19 @@ class SSRAlgorithm:
                 loss, parts = self.perception.prediction_loss(
                     torch.stack(zs), torch.stack(lvs), torch.stack(vs), target, cfg
                 )
+                if rear_maps:
+                    from .memory import memory_loss
+
+                    extra_loss, extra_parts = memory_loss(
+                        torch.stack(rear_maps), torch.stack(teacher_actions), batch, ids, cfg
+                    )
+                    loss = loss + extra_loss
+                    parts.update(extra_parts)
+                # Consistency differentiates through the original actor into perception.
+                # Only the prediction optimizer owns and updates the perception parameters.
                 self._step(loss, "prediction", self.perception)
+                if teacher_actions:
+                    self.optimizers["ppo"].zero_grad(set_to_none=True)
                 stats.append({k: v.detach().item() for k, v in parts.items()})
         return (
             {"Prediction/" + k: sum(s[k] for s in stats) / len(stats) for k in stats[0]}

@@ -124,3 +124,35 @@ register_instinct_task(
     play_env_cfg_factory=_parkour_stairs_play_env_cfg,
     instinct_rl_cfg_factory=_parkour_stairs_rl_cfg,
 )
+
+
+def _bidirectional_env_cfg():
+    from .bidirectional_ssr_cfg import env_cfg
+
+    return env_cfg()
+
+
+def _bidirectional_play_env_cfg():
+    from .bidirectional_ssr_cfg import play_env_cfg
+
+    return play_env_cfg()
+
+
+def _bidirectional_agent_cfg():
+    from .bidirectional_ssr_cfg import agent_cfg
+
+    return agent_cfg()
+
+
+for task_id, factory in (
+    ("Instinct-stairs-Bidirectional-SSR-G1-v0", _bidirectional_env_cfg),
+    ("Instinct-stairs-Bidirectional-SSR-G1-Play-v0", _bidirectional_play_env_cfg),
+):
+    register_instinct_task(
+        task_id=task_id,
+        env_cfg_factory=factory,
+        play_env_cfg_factory=_bidirectional_play_env_cfg,
+        instinct_rl_cfg_factory=_bidirectional_agent_cfg,
+        env_entry_point="instinct_mj.rl.stairs_ssr.env:BidirectionalStairsSSREnv",
+        runner_entry_point="instinct_mj.rl.stairs_ssr.bidirectional:BidirectionalSSRRunner",
+    )

@@ -234,7 +234,12 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
     )
     runner.add_git_repo_to_log(__file__)
 
-    if cfg.agent.resume:
+    direct_ssr_checkpoint = getattr(cfg.agent, "ssr_checkpoint", None)
+    if direct_ssr_checkpoint:
+        if cfg.agent.resume:
+            raise ValueError("Use either --agent.ssr-checkpoint or --agent.resume")
+        runner.load(str(Path(direct_ssr_checkpoint).expanduser()))
+    elif cfg.agent.resume:
         log_root_path = log_dir.parent
         load_run = Path(cfg.agent.load_run).expanduser() if cfg.agent.load_run else None
         if load_run is not None and load_run.is_absolute():
@@ -279,7 +284,8 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
         raise KeyboardInterrupt
 
     install_signal_numbers: list[int] = [signal.SIGINT, signal.SIGTERM]
-    install_signal_numbers.append(signal.SIGQUIT)
+    if hasattr(signal, "SIGQUIT"):
+        install_signal_numbers.append(signal.SIGQUIT)
     for signum in install_signal_numbers:
         signal_handlers_to_restore[signum] = signal.getsignal(signum)
         signal.signal(signum, _interrupt_handler)

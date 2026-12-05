@@ -73,6 +73,19 @@ def _pixel_rays(cfg: dict) -> np.ndarray:
     return rays
 
 
+def _bilinear_rays(cfg):
+    frames = []
+    for dy in (-0.5, 0.5):
+        for dx in (-0.5, 0.5):
+            depth_cfg = dict(cfg["depth"])
+            depth_cfg["raw_center_x0"] += dx
+            depth_cfg["raw_center_y0"] += dy
+            sample_cfg = {**cfg, "depth": depth_cfg}
+            frames.append(_pixel_rays(sample_cfg))
+    # The four contributing pixels are precomputed outside the physics loop.
+    return frames
+
+
 def _add_floor(spec, height: float = 0.0) -> None:
     import mujoco
 
@@ -105,6 +118,13 @@ def build_model(cfg: dict, terrain: str):
     import mujoco
 
     spec = mujoco.MjSpec.from_file(cfg["mjcf"])
+    if cfg.get("format") == "g1-stairs-ssr-bidirectional-deploy-v1":
+        for geom in spec.geoms:
+            name = geom.name or ""
+            if "_foot" in name and name.endswith("_collision"):
+                geom.pos[2] = -0.025
+                geom.priority = 0
+                geom.friction = [0.6, 0.005, 0.0001]
     _add_floor(spec)
     if terrain == "stairs":
         _add_stairs(spec)
@@ -216,6 +236,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--depth", default="ray", choices=["ray", "zero"], help="zero = blind ablation (2.5 m)")
     ap.add_argument("--seconds", type=float, default=20.0)
     ap.add_argument("--vx", type=float, default=0.6)
+    ap.add_argument("--reverse-at", type=float, help="seconds of forward motion before the hold")
+    ap.add_argument("--hold", type=float, default=0.5, help="seconds at zero command before reversing")
+    ap.add_argument("--backward-vx", type=float, default=-0.25)
     ap.add_argument("--vy", type=float, default=0.0)
     ap.add_argument("--yaw", type=float, default=0.0, help="yaw-rate command (rad/s)")
     ap.add_argument("--ramp", type=float, default=0.0, help="seconds to ramp the command in (0 = step)")
@@ -223,6 +246,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reset-below", type=float, default=0.25, help="re-init the robot when the base drops below this z")
     ap.add_argument("--dry-run", action="store_true", help="zero actions instead of running the ONNX (smoke test)")
     args = ap.parse_args(argv)
+    if args.reverse_at is not None and (
+        args.reverse_at < 0 or args.hold < 0 or args.vx <= 0 or args.backward_vx >= 0
+    ):
+        ap.error("round trips require forward vx > 0, backward vx < 0 and nonnegative times")
 
     import mujoco
     import onnxruntime as ort
@@ -239,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     data = mujoco.MjData(model)
     robot = Robot(model, cfg)
     rays_cam = _pixel_rays(cfg)
+    bidirectional = cfg.get("format") == "g1-stairs-ssr-bidirectional-deploy-v1"
+    bilinear_rays = _bilinear_rays(cfg) if bidirectional else None
     limits = cfg["command_ranges"]["limits"]
     command = np.array(
         [
@@ -286,20 +315,32 @@ def main(argv: list[str] | None = None) -> int:
     fallen_at = None
     for step in range(n_control):
         ramp = 1.0 if args.ramp <= 0.0 else min(1.0, (step * control_dt) / args.ramp)
+        elapsed = step * control_dt
         cmd_now = command * ramp
+        if args.reverse_at is not None and elapsed >= args.reverse_at:
+            cmd_now[:] = 0
+            if elapsed >= args.reverse_at + args.hold:
+                cmd_now[0] = np.clip(args.backward_vx, -limits.get("lin_vel_x", 1.2), 0)
         obs96 = robot.proprio(data, cmd_now, prev_action)
         history.append(obs96)
         if args.depth == "ray":
-            depth = depth_image(model, data, robot, rays_cam, cfg)
+            if bilinear_rays is None:
+                depth = depth_image(model, data, robot, rays_cam, cfg)
+            else:
+                depth = np.mean(
+                    [depth_image(model, data, robot, rays, cfg) for rays in bilinear_rays], axis=0
+                )
         else:
             depth = np.full(tuple(cfg["depth"]["out"]), float(cfg["depth"]["max_distance"]), dtype=np.float32)
+        if bidirectional:
+            depth = depth / float(cfg["depth"]["max_distance"])
         if session is not None:
             feed = {
                 "proprio_history": np.stack(history)[None].astype(np.float32),
                 "depth": depth[None, None].astype(np.float32),
                 "hidden_in": hidden[None].astype(np.float32),
             }
-            action, hidden_out, _hb, _hf, _vel = session.run(None, feed)
+            action, hidden_out = session.run(["action", "hidden_out"], feed)
             action = action[0].astype(np.float32)
             hidden = hidden_out[0].astype(np.float32)
         else:

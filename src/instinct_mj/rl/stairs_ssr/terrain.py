@@ -81,6 +81,20 @@ class TerrainGeometry:
         xy = centers[..., None, :2] + rotate_xy(offsets, yaw[..., None])
         return self.sample(xy)
 
+    def rear_offsets(self, shape):
+        x, y = torch.meshgrid(
+            torch.linspace(-1.8, 0, shape[0], device=self.heights.device),
+            torch.linspace(-0.5, 0.5, shape[1], device=self.heights.device),
+            indexing="ij",
+        )
+        return torch.stack((x, y), -1).flatten(0, 1)
+
+    def rear_labels(self, root, yaw, shape):
+        offsets = self.rear_offsets(shape)
+        xy = root[:, None, :2] + rotate_xy(offsets, yaw[:, None])
+        height, valid = self.sample(xy)
+        return height - root[:, 2, None], valid, xy
+
     def labels(self, root, root_yaw, sole, foot_yaw):
         hb, bv = self.patch(root, root_yaw, self.body_offsets)
         hf, fv = self.patch(sole, foot_yaw, self.foot_offsets)

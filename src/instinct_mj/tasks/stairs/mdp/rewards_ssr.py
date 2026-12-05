@@ -30,6 +30,8 @@ import torch
 from mjlab.managers import SceneEntityCfg
 from mjlab.sensor import ContactSensor
 
+from instinct_mj.rl.stairs_ssr.route import command_direction
+
 # ---------------------------------------------------------------------------------------------
 # paper constants (Table 7)
 # ---------------------------------------------------------------------------------------------
@@ -190,7 +192,14 @@ def _contact_flags(env, sensor_name: str, threshold: float) -> torch.Tensor:
     return torch.max(force, dim=2)[0] > threshold
 
 
-def _foot_swing_state(env, key: str, asset, feet_ids, contact: torch.Tensor):
+def _travel_direction(env, command):
+    if getattr(env, "ssr_bidirectional", False):
+        return command_direction(command)
+    return torch.ones_like(command)
+
+
+def _foot_swing_state(env, key: str, asset, feet_ids, contact: torch.Tensor,
+                      command_name="base_velocity"):
     """Clearance and body-frame fore-aft travel of each foot **since it last left the ground**.
 
     Returns ``(travel, lift)``, both ``(N, 2)``:
@@ -223,6 +232,14 @@ def _foot_swing_state(env, key: str, asset, feet_ids, contact: torch.Tensor):
     qw, qx, qy, qz = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
     yaw = torch.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
     travel = torch.cos(yaw)[:, None] * delta[..., 0] + torch.sin(yaw)[:, None] * delta[..., 1]
+    if getattr(env, "ssr_bidirectional", False):
+        direction = _travel_direction(env, _command(env, command_name)[:, 0])[:, None]
+        latched = getattr(env, f"_ssr_{key}_direction", direction.expand_as(travel))
+        if fresh is not None:
+            latched = torch.where((fresh == 0)[:, None], direction, latched)
+        # Use the last stance command for the entire swing, including touchdown.
+        travel = travel * latched
+        setattr(env, f"_ssr_{key}_direction", torch.where(contact, direction, latched))
     return travel, delta[..., 2]
 
 
@@ -293,6 +310,9 @@ def track_lin_shortfall(
     asset = _asset(env, asset_cfg)
     v_x = asset.data.root_link_lin_vel_b[:, 0]
     cmd_x = _command(env, command_name)[:, 0]
+    if getattr(env, "ssr_bidirectional", False):
+        v_x = v_x * _travel_direction(env, cmd_x)
+        cmd_x = cmd_x.abs()
     denom = torch.clamp(cmd_x, min=command_eps)          # never zero -> never inf/NaN
     short = torch.clamp((denom - v_x) / denom, 0.0, 1.0)  # 0 when v >= cmd, 1 when v <= 0
     active = (cmd_x > command_eps).float()                # zero command pays nothing
@@ -503,6 +523,13 @@ def swing_back_penalty(
     qw, qx, qy, qz = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
     yaw = torch.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
     rel_x = torch.cos(yaw)[:, None] * rel[..., 0] + torch.sin(yaw)[:, None] * rel[..., 1]
+    if getattr(env, "ssr_bidirectional", False):
+        direction = _travel_direction(env, _command(env, "base_velocity")[:, 0])[:, None]
+        latched = getattr(env, "_ssr_swing_velocity_direction", direction.expand_as(rel_x))
+        anchor = contact | (env.episode_length_buf == 0)[:, None]
+        direction = torch.where(anchor, direction, latched)
+        env._ssr_swing_velocity_direction = direction
+        rel_x = rel_x * direction
     # ``max=2.0``: defensive clamp. A single physics glitch (body teleport, solver blow-up) can report a
     # foot speed of thousands of m/s, and squaring that produced -4390 / -1799 reward spikes in training
     # (iter 9942 and 10082). A real swing never exceeds ~2 m/s, so the clamp costs nothing.
@@ -574,7 +601,7 @@ def foot_landing_soft(
 
     vz = asset.data.body_link_lin_vel_w[:, feet_ids, 2]
     descent = torch.clamp(-torch.minimum(vz, vz_prev), min=0.0)
-    travel, _lift = _foot_swing_state(env, "softland", asset, feet_ids, contact)
+    travel, _lift = _foot_swing_state(env, "softland", asset, feet_ids, contact, command_name)
 
     feet = asset.data.body_link_pos_w[:, feet_ids, :]
     from instinct_mj.rl.terrain_sampler import get_sampler
@@ -592,7 +619,10 @@ def foot_landing_soft(
         * on_surface
     )
     cmd = _command(env, command_name)
-    active = (cmd[:, 0] > command_eps).float()
+    vx_cmd = cmd[:, 0]
+    if getattr(env, "ssr_bidirectional", False):
+        vx_cmd = vx_cmd.abs()
+    active = (vx_cmd > command_eps).float()
     out = torch.sum(soft * step_frac * gate, dim=1) * active
 
     setattr(env, "_ssr_softland_contact", contact.clone())
@@ -715,6 +745,9 @@ def forward_progress(
     asset = _asset(env, asset_cfg)
     v_x = asset.data.root_link_lin_vel_b[:, 0]
     cmd = _command(env, command_name)[:, 0]
+    if getattr(env, "ssr_bidirectional", False):
+        v_x = v_x * _travel_direction(env, cmd)
+        cmd = cmd.abs()
     denom = torch.clamp(cmd, min=0.1)
     active = (cmd > command_eps).float()
     progress = torch.clamp(v_x, min=0.0) .clamp(max=denom)
@@ -1077,6 +1110,7 @@ def single_support_stairs(
     # landings while gaining 0 treads). Gating on the base forward speed makes the payment conditional on
     # "alternating while advancing", which is the rubric's actual requirement.
     vx = asset.data.root_link_lin_vel_b[:, 0]
+    vx = vx * _travel_direction(env, cmd[:, 0])
     moving = (vx > 0.08).float()
     return one.float() * bell_air * owned * active * moving
 
@@ -1207,7 +1241,7 @@ def stride_length(
     """
     asset = _asset(env, asset_cfg)
     contact = _contact_flags(env, sensor_name, contact_threshold)
-    travel, lift = _foot_swing_state(env, "stride", asset, asset_cfg.body_ids, contact)
+    travel, lift = _foot_swing_state(env, "stride", asset, asset_cfg.body_ids, contact, command_name)
     airborne = (~contact).float()
     one_air = (airborne.sum(dim=1) == 1).float()
     swing = (torch.clamp(travel, min=0.0) * airborne).sum(dim=1)   # the airborne foot's travel
@@ -1216,8 +1250,13 @@ def stride_length(
     swing_ok = (air <= max_air).all(dim=1).float()
     cmd = _command(env, command_name)
     vx = asset.data.root_link_lin_vel_b[:, 0]
+    vx_cmd = cmd[:, 0]
+    direction = _travel_direction(env, vx_cmd)
+    if getattr(env, "ssr_bidirectional", False):
+        vx = vx * direction
+        vx_cmd = vx_cmd.abs()
     gate = (
-        (cmd[:, 0] > command_eps).float()
+        (vx_cmd > command_eps).float()
         * (vx > min_speed).float()
         * one_air
         * swing_ok
@@ -1240,5 +1279,14 @@ def stride_length(
         if stairs_target is not None:
             tgt = torch.where(terrain != 0, torch.full_like(tgt, float(stairs_target)), tgt)
         if down_target is not None:
-            tgt = torch.where(terrain == 2, torch.full_like(tgt, float(down_target)), tgt)
+            descending = terrain == 2
+            if getattr(env, "ssr_bidirectional", False):
+                term = env.command_manager.get_term(command_name)
+                ground_direction = getattr(term, "edge_direction", None)
+                if ground_direction is not None:
+                    descending = torch.where(
+                        ground_direction != 0, ground_direction * direction < 0,
+                        descending | (terrain == 4) | (terrain == 6),
+                    )
+            tgt = torch.where(descending, torch.full_like(tgt, float(down_target)), tgt)
     return torch.clamp(swing / torch.clamp(tgt, min=1e-3), max=1.0) * gate

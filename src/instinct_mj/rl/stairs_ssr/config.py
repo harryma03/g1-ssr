@@ -8,6 +8,8 @@ from instinct_mj.rl.config import (
     InstinctRlPpoAlgorithmCfg,
 )
 
+from .curriculum import BidirectionalCurriculumCfg
+
 PROPRIO_DIM = 96
 HISTORY = 8
 DEPTH_HW = (36, 36)
@@ -97,3 +99,37 @@ class G1StairsSSRRunnerCfg(InstinctRlOnPolicyRunnerCfg):
 
 def agent_cfg():
     return G1StairsSSRRunnerCfg()
+
+
+@dataclass
+class BidirectionalSSRConfig(SSRConfig):
+    gru_hidden_dim: int = 256
+    rear_latent_dim: int = 32
+    rear_map_shape: tuple[int, int] = (19, 11)
+    rear_map_coef: float = 2.0
+    backward_map_weight: float = 1.5
+    teacher_coef: float = 1.0
+    perception_lr_scale: float = 0.1
+    auxiliary_env_batch: int = 8
+    mini_batches: int = 64
+
+    def __post_init__(self):
+        self.rear_map_shape = tuple(self.rear_map_shape)
+        if any(n <= 0 or n % 2 for n in (self.gru_hidden_dim, self.rear_latent_dim)):
+            raise ValueError("Equivariant hidden and rear latent widths must be positive and even")
+        if len(self.rear_map_shape) != 2 or min(self.rear_map_shape) < 2:
+            raise ValueError("Rear map requires at least two samples per axis")
+        if self.auxiliary_env_batch < 1:
+            raise ValueError("auxiliary_env_batch must be positive")
+
+
+@dataclass
+class G1BidirectionalSSRRunnerCfg(G1StairsSSRRunnerCfg):
+    num_steps_per_env: int = 256
+    max_iterations: int = 10000
+    experiment_name: str = "g1_stairs_bidirectional_ssr"
+    ssr: BidirectionalSSRConfig = field(default_factory=BidirectionalSSRConfig)
+    bidirectional_curriculum: BidirectionalCurriculumCfg = field(
+        default_factory=BidirectionalCurriculumCfg
+    )
+    ssr_checkpoint: str | None = None

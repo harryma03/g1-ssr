@@ -85,7 +85,7 @@ class TeleopVelocityCommand(PoseVelocityCommand):
 
         # Training only covered 0.45-1.0 m/s forward; a nearly-centred stick would
         # otherwise command a speed the policy never saw (and tends to stumble on).
-        if vx != 0.0:
+        if vx != 0.0 and (vx > 0.0 or not self.cfg.allow_backward):
             vx = float(np.clip(max(vx, self.cfg.min_lin_x), *self.cfg.ranges.lin_vel_x))
 
         self.teleop_command_b[env_idx, 0] = vx

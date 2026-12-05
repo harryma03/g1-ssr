@@ -43,6 +43,7 @@ class DeploymentPolicy(nn.Module):
 
 class StairsSSRRunner:
     checkpoint_format = "g1-stairs-ssr-v1"
+    config_class = SSRConfig
 
     def __init__(self, env, train_cfg, log_dir=None, device="cpu", **kwargs):
         if (
@@ -55,7 +56,7 @@ class StairsSSRRunner:
         self.env, self.base = env, env.unwrapped
         self.device = torch.device(device)
         self.train_cfg = train_cfg
-        self.cfg = SSRConfig(**train_cfg.get("ssr", {}))
+        self.cfg = self.config_class(**train_cfg.get("ssr", {}))
         self.joint_names = list(self.base.scene["robot"].joint_names)
         if env.num_actions != 29:
             raise ValueError("SSR requires G1 29 actions")
@@ -77,7 +78,7 @@ class StairsSSRRunner:
                     f"{group}: expected {size}, got {actual}; use the SSR env config"
                 )
         self.alg = SSRAlgorithm(self.joint_names, self.cfg, device)
-        self.hidden = torch.zeros(env.num_envs, 256, device=device)
+        self.hidden = torch.zeros(env.num_envs, self.alg.perception.hidden_dim, device=device)
         self.targets = None
         self.current_learning_iteration = 0
         self.num_steps_per_env = int(train_cfg.get("num_steps_per_env", 24))
@@ -121,6 +122,7 @@ class StairsSSRRunner:
         reference = self._observations["amp_reference"]
         amp_valid = self._observations["amp_valid"].flatten().bool()
         rs = self.alg.discriminators.reward(amp, data["groups"])
+        additional = self.rollout_labels(obs, data, h)
         self.targets.add_queries(
             critic_obs, action, data["root"], data["yaw"], data["contact"]
         )
@@ -135,6 +137,8 @@ class StairsSSRRunner:
         scale = self.base.step_dt if self.base.cfg.scale_rewards_by_dt else 1.0
         reward = torch.stack((task_reward.sum(-1), rf * scale, rs * scale), -1)
         done = done.bool()
+        self.complete_rollout_labels(additional, terminal, done, rs)
+        reward[:, -1] = rs * scale
         terminated = terminal["terminated"]
         if self.base.cfg.is_finite_horizon:
             terminated = terminated | terminal["truncated"]
@@ -155,7 +159,7 @@ class StairsSSRRunner:
         self.targets.observe(
             terminal["sole"][..., :2], terminal["contact"], support, done
         )
-        self.hidden = h * (~done[:, None])
+        self.hidden = h.masked_fill(done[:, None], 0)
         record = {
             "observation": obs.to(torch.float16),
             "actor": actor,
@@ -183,10 +187,17 @@ class StairsSSRRunner:
             "hf": data["hf"],
             "hb_valid": data["hb_valid"],
             "hf_valid": data["hf_valid"],
+            **additional,
         }
         record = {k: v.detach().clone() for k, v in record.items()}
         self._observations = extras["observations"]
         return next_obs, extras["observations"]["critic"], record
+
+    def rollout_labels(self, obs, data, hidden):
+        return {}
+
+    def complete_rollout_labels(self, labels, terminal, done, style_reward):
+        pass
 
     def collect(self):
         self.episode_logs = []
@@ -199,13 +210,14 @@ class StairsSSRRunner:
             obs = self._observations["policy"]
         critic = self._observations["critic"]
         start = self.hidden.clone()
-        records = defaultdict(list)
+        batch = {}
         self.alg.models.eval()
-        for _ in range(self.num_steps_per_env):
+        for step in range(self.num_steps_per_env):
             obs, critic, record = self.rollout_step(obs, critic)
             for key, value in record.items():
-                records[key].append(value)
-        batch = {k: torch.stack(v) for k, v in records.items()}
+                if step == 0:
+                    batch[key] = value.new_empty((self.num_steps_per_env, *value.shape))
+                batch[key][step].copy_(value)
         batch["initial_hidden"] = start
         return batch
 
@@ -235,6 +247,7 @@ class StairsSSRRunner:
                 self.alg.models.train()
                 metrics = self.alg.update(batch, self.targets)
                 self.current_learning_iteration = iteration + 1
+                self.after_update(batch, metrics)
                 for k, name in enumerate(("task", "foothold", "style")):
                     metrics["Reward/" + name] = batch["reward"][..., k].mean().item()
                 metrics["Curriculum/level"] = (
@@ -272,9 +285,9 @@ class StairsSSRRunner:
                     and (iteration + 1) % int(self.train_cfg.get("save_interval", 1000))
                     == 0
                 ):
-                    self.save(self.log_dir / f"model_{iteration + 1}.pt")
+                    self.save_iteration(iteration + 1)
             if self.log_dir:
-                self.save(self.log_dir / f"model_{self.current_learning_iteration}.pt")
+                self.save_iteration(self.current_learning_iteration)
         except KeyboardInterrupt:
             if self.log_dir:
                 self.save(self.log_dir / "model_interrupted.pt")
@@ -282,6 +295,9 @@ class StairsSSRRunner:
         finally:
             if self.writer:
                 self.writer.flush()
+
+    def save_iteration(self, iteration):
+        self.save(self.log_dir / f"model_{iteration}.pt")
 
     def save(self, path, infos=None):
         terrain = self.base.scene.terrain
@@ -306,11 +322,18 @@ class StairsSSRRunner:
             if self.device.type == "cuda"
             else [],
         }
+        state.update(self.checkpoint_metadata())
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         torch.save(state, temporary)
         os.replace(temporary, path)
+
+    def after_update(self, batch, metrics):
+        pass
+
+    def checkpoint_metadata(self):
+        return {}
 
     def load(self, path, load_optimizer=True, **kwargs):
         state = torch.load(path, map_location=self.device, weights_only=True)
@@ -434,12 +457,12 @@ class StairsSSRRunner:
     def get_inference_policy(self, device=None):
         device = self.device if device is None else torch.device(device)
         self.alg.models.to(device).eval()
-        hidden = torch.zeros(self.env.num_envs, 256, device=device)
+        hidden = torch.zeros(self.env.num_envs, self.alg.perception.hidden_dim, device=device)
 
         @torch.no_grad()
         def policy(obs):
             nonlocal hidden
-            hidden = hidden * (self.env.episode_length_buf.to(device) != 0)[:, None]
+            hidden = hidden.masked_fill((self.env.episode_length_buf.to(device) == 0)[:, None], 0)
             actor, hidden = self.alg.encode(obs.to(device), hidden)
             return self.alg.actor_critic(actor)
 
@@ -448,11 +471,11 @@ class StairsSSRRunner:
     def export_as_onnx(self, obs, export_model_dir, **kwargs):
         output = Path(export_model_dir)
         output.mkdir(parents=True, exist_ok=True)
-        model = DeploymentPolicy(self.alg.perception, self.alg.actor_critic).eval()
+        model = self.deployment_policy().eval()
         inputs = (
             torch.zeros(1, 8, 96, device=self.device),
             torch.zeros(1, 1, 36, 36, device=self.device),
-            torch.zeros(1, 256, device=self.device),
+            torch.zeros(1, self.alg.perception.hidden_dim, device=self.device),
         )
         names = [
             "proprio_history",
@@ -464,6 +487,7 @@ class StairsSSRRunner:
             "height_feet",
             "velocity",
         ]
+        names.extend(self.extra_deployment_outputs())
         torch.onnx.export(
             model,
             inputs,
@@ -492,11 +516,21 @@ class StairsSSRRunner:
                         "(joint_velocity - default_joint_velocity) * 0.05 (29)",
                         "previous_raw_policy_action (29)",
                     ],
-                    "hidden_reset": "zero all 256 values for each reset environment",
+                    "hidden_reset": "zero hidden for each reset environment",
                     "body_map_shape": [18, 10],
                     "foot_map_shape": [2, 10, 5],
                     "map_convention": "x then y; ground_z minus root/sole_z; feet left then right",
+                    **self.extra_deployment_contract(),
                 },
                 indent=2,
             )
         )
+
+    def deployment_policy(self):
+        return DeploymentPolicy(self.alg.perception, self.alg.actor_critic)
+
+    def extra_deployment_outputs(self):
+        return []
+
+    def extra_deployment_contract(self):
+        return {}
