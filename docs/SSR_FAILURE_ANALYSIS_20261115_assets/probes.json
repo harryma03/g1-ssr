@@ -1,0 +1,61 @@
+{
+  "held_swing_foot": {
+    "clearance_raw": 1.0,
+    "flight_raw": 0.0,
+    "clearance_reward_per_step": 0.16
+  },
+  "zero_net_swing_cycle": {
+    "forward_raw": 1.0,
+    "backward_raw": 0.0,
+    "two_step_stride_reward": 0.2
+  },
+  "yaw_only_command": {
+    "stand_hop_raw": 1.0,
+    "stand_hop_reward": -0.5,
+    "clearance_raw": 0.0
+  },
+  "zero_net_body_bob": {
+    "up_raw": 0.05000000074505806,
+    "down_raw": 0.0,
+    "two_step_reward": 0.030000000447034835
+  },
+  "curriculum_remaining_loophole": {
+    "sideways_body_raise_promoted": true,
+    "sideways_fallen_down_promoted": true
+  },
+  "reset_fix_verified": {
+    "reset_row": 0.9200000166893005,
+    "untouched_row": 0.5199999809265137
+  },
+  "bad_imagined_landing_gate": [
+    {
+      "level": 0,
+      "reward": 1.0,
+      "rho": [
+        [
+          0.0,
+          0.0
+        ]
+      ]
+    },
+    {
+      "level": 1,
+      "reward": 1.1253474241357253e-07,
+      "rho": [
+        [
+          0.0,
+          1.0000001192092896
+        ]
+      ]
+    }
+  ],
+  "evaluator_flat_synchronous_contacts": {
+    "treads": 4,
+    "alt": 1.0,
+    "landings": 8,
+    "landings_L": 4,
+    "landings_R": 4,
+    "dz": 0.0899999737739563,
+    "dx": 0.0
+  }
+}

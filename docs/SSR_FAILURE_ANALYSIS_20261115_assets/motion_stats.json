@@ -1,0 +1,618 @@
+{
+  "up": [
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_001__A300_M_retargetted.npz",
+      "frames": 390,
+      "seconds": 3.2416666666666667,
+      "speed_median": 0.5384964942932129,
+      "fraction_gt_055": 0.455012853470437,
+      "mean_vz": 0.2971021234989166,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_001__A300_retargetted.npz",
+      "frames": 390,
+      "seconds": 3.2416666666666667,
+      "speed_median": 0.5385860800743103,
+      "fraction_gt_055": 0.455012853470437,
+      "mean_vz": 0.29706501960754395,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_002__A300_M_retargetted.npz",
+      "frames": 422,
+      "seconds": 3.5083333333333333,
+      "speed_median": 0.5779575109481812,
+      "fraction_gt_055": 0.5463182897862233,
+      "mean_vz": 0.31348395347595215,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_002__A300_retargetted.npz",
+      "frames": 422,
+      "seconds": 3.5083333333333333,
+      "speed_median": 0.5779949426651001,
+      "fraction_gt_055": 0.5463182897862233,
+      "mean_vz": 0.3134831190109253,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_003__A300_M_retargetted.npz",
+      "frames": 558,
+      "seconds": 4.641666666666667,
+      "speed_median": 0.5412468910217285,
+      "fraction_gt_055": 0.4865350089766607,
+      "mean_vz": 0.26783671975135803,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_003__A300_retargetted.npz",
+      "frames": 558,
+      "seconds": 4.641666666666667,
+      "speed_median": 0.5415929555892944,
+      "fraction_gt_055": 0.4865350089766607,
+      "mean_vz": 0.2678277790546417,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_101__A301_M_retargetted.npz",
+      "frames": 413,
+      "seconds": 3.433333333333333,
+      "speed_median": 0.5803006887435913,
+      "fraction_gt_055": 0.5946601941747572,
+      "mean_vz": 0.35459014773368835,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_101__A301_retargetted.npz",
+      "frames": 413,
+      "seconds": 3.433333333333333,
+      "speed_median": 0.5802593231201172,
+      "fraction_gt_055": 0.5946601941747572,
+      "mean_vz": 0.3546105623245239,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_102__A301_M_retargetted.npz",
+      "frames": 431,
+      "seconds": 3.5833333333333335,
+      "speed_median": 0.578546404838562,
+      "fraction_gt_055": 0.5651162790697675,
+      "mean_vz": 0.34959256649017334,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_102__A301_retargetted.npz",
+      "frames": 431,
+      "seconds": 3.5833333333333335,
+      "speed_median": 0.5787770748138428,
+      "fraction_gt_055": 0.5651162790697675,
+      "mean_vz": 0.34964168071746826,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_103__A301_M_retargetted.npz",
+      "frames": 413,
+      "seconds": 3.433333333333333,
+      "speed_median": 0.5855056047439575,
+      "fraction_gt_055": 0.5655339805825242,
+      "mean_vz": 0.35718995332717896,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_up_start_R_103__A301_retargetted.npz",
+      "frames": 413,
+      "seconds": 3.433333333333333,
+      "speed_median": 0.5858016610145569,
+      "fraction_gt_055": 0.5679611650485437,
+      "mean_vz": 0.3572103977203369,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_001__A300_M_retargetted.npz",
+      "frames": 717,
+      "seconds": 5.966666666666667,
+      "speed_median": 0.2850540280342102,
+      "fraction_gt_055": 0.030726256983240222,
+      "mean_vz": 0.16921094059944153,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_001__A300_retargetted.npz",
+      "frames": 717,
+      "seconds": 5.966666666666667,
+      "speed_median": 0.28506535291671753,
+      "fraction_gt_055": 0.030726256983240222,
+      "mean_vz": 0.16918770968914032,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_002__A300_M_retargetted.npz",
+      "frames": 754,
+      "seconds": 6.275,
+      "speed_median": 0.274368554353714,
+      "fraction_gt_055": 0.021248339973439574,
+      "mean_vz": 0.16598129272460938,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_002__A300_retargetted.npz",
+      "frames": 754,
+      "seconds": 6.275,
+      "speed_median": 0.2746817171573639,
+      "fraction_gt_055": 0.021248339973439574,
+      "mean_vz": 0.1659523844718933,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_003__A300_M_retargetted.npz",
+      "frames": 679,
+      "seconds": 5.65,
+      "speed_median": 0.274509072303772,
+      "fraction_gt_055": 0.030973451327433628,
+      "mean_vz": 0.16136203706264496,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_003__A300_retargetted.npz",
+      "frames": 679,
+      "seconds": 5.65,
+      "speed_median": 0.2739638090133667,
+      "fraction_gt_055": 0.030973451327433628,
+      "mean_vz": 0.16138949990272522,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_101__A301_M_retargetted.npz",
+      "frames": 586,
+      "seconds": 4.875,
+      "speed_median": 0.354996919631958,
+      "fraction_gt_055": 0.08376068376068375,
+      "mean_vz": 0.215122252702713,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_101__A301_retargetted.npz",
+      "frames": 586,
+      "seconds": 4.875,
+      "speed_median": 0.3548319339752197,
+      "fraction_gt_055": 0.08376068376068375,
+      "mean_vz": 0.21514470875263214,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_102__A301_M_retargetted.npz",
+      "frames": 570,
+      "seconds": 4.741666666666666,
+      "speed_median": 0.3679044544696808,
+      "fraction_gt_055": 0.06502636203866433,
+      "mean_vz": 0.23949790000915527,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_102__A301_retargetted.npz",
+      "frames": 570,
+      "seconds": 4.741666666666666,
+      "speed_median": 0.36808809638023376,
+      "fraction_gt_055": 0.06502636203866433,
+      "mean_vz": 0.23948127031326294,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_103__A301_M_retargetted.npz",
+      "frames": 553,
+      "seconds": 4.6,
+      "speed_median": 0.38904404640197754,
+      "fraction_gt_055": 0.15579710144927536,
+      "mean_vz": 0.25226497650146484,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_up_start_R_103__A301_retargetted.npz",
+      "frames": 553,
+      "seconds": 4.6,
+      "speed_median": 0.3891599476337433,
+      "fraction_gt_055": 0.15579710144927536,
+      "mean_vz": 0.2522434890270233,
+      "jog": false
+    }
+  ],
+  "down": [
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_001__A300_M_retargetted.npz",
+      "frames": 738,
+      "seconds": 6.141666666666667,
+      "speed_median": 0.31394729018211365,
+      "fraction_gt_055": 0.0013568521031207597,
+      "mean_vz": -0.22925293445587158,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_001__A300_retargetted.npz",
+      "frames": 738,
+      "seconds": 6.141666666666667,
+      "speed_median": 0.3137845993041992,
+      "fraction_gt_055": 0.0013568521031207597,
+      "mean_vz": -0.22925694286823273,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_002__A300_M_retargetted.npz",
+      "frames": 688,
+      "seconds": 5.725,
+      "speed_median": 0.3574414551258087,
+      "fraction_gt_055": 0.01455604075691412,
+      "mean_vz": -0.24187017977237701,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_002__A300_retargetted.npz",
+      "frames": 688,
+      "seconds": 5.725,
+      "speed_median": 0.35755348205566406,
+      "fraction_gt_055": 0.01455604075691412,
+      "mean_vz": -0.2418494075536728,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_102__A301_M_retargetted.npz",
+      "frames": 593,
+      "seconds": 4.933333333333334,
+      "speed_median": 0.42875272035598755,
+      "fraction_gt_055": 0.07263513513513513,
+      "mean_vz": -0.295524537563324,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_102__A301_retargetted.npz",
+      "frames": 593,
+      "seconds": 4.933333333333334,
+      "speed_median": 0.42866387963294983,
+      "fraction_gt_055": 0.07263513513513513,
+      "mean_vz": -0.29551565647125244,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_104__A301_M_retargetted.npz",
+      "frames": 553,
+      "seconds": 4.6,
+      "speed_median": 0.4881962537765503,
+      "fraction_gt_055": 0.2536231884057971,
+      "mean_vz": -0.3046652376651764,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_loop_R_104__A301_retargetted.npz",
+      "frames": 553,
+      "seconds": 4.6,
+      "speed_median": 0.48804521560668945,
+      "fraction_gt_055": 0.2536231884057971,
+      "mean_vz": -0.3046727478504181,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_001__A300_M_retargetted.npz",
+      "frames": 460,
+      "seconds": 3.825,
+      "speed_median": 0.29256272315979004,
+      "fraction_gt_055": 0.0,
+      "mean_vz": -0.16505199670791626,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_001__A300_retargetted.npz",
+      "frames": 460,
+      "seconds": 3.825,
+      "speed_median": 0.29276299476623535,
+      "fraction_gt_055": 0.0,
+      "mean_vz": -0.1650218367576599,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_002__A300_M_retargetted.npz",
+      "frames": 653,
+      "seconds": 5.433333333333334,
+      "speed_median": 0.28669050335884094,
+      "fraction_gt_055": 0.0,
+      "mean_vz": -0.11823088675737381,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_002__A300_retargetted.npz",
+      "frames": 653,
+      "seconds": 5.433333333333334,
+      "speed_median": 0.28688281774520874,
+      "fraction_gt_055": 0.0,
+      "mean_vz": -0.11822058260440826,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_003__A300_M_retargetted.npz",
+      "frames": 461,
+      "seconds": 3.8333333333333335,
+      "speed_median": 0.3109228014945984,
+      "fraction_gt_055": 0.0,
+      "mean_vz": -0.16758009791374207,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_003__A300_retargetted.npz",
+      "frames": 461,
+      "seconds": 3.8333333333333335,
+      "speed_median": 0.31094759702682495,
+      "fraction_gt_055": 0.0,
+      "mean_vz": -0.167558491230011,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_101__A301_M_retargetted.npz",
+      "frames": 486,
+      "seconds": 4.041666666666667,
+      "speed_median": 0.3458504378795624,
+      "fraction_gt_055": 0.07835051546391752,
+      "mean_vz": -0.1753397136926651,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_101__A301_retargetted.npz",
+      "frames": 486,
+      "seconds": 4.041666666666667,
+      "speed_median": 0.34564507007598877,
+      "fraction_gt_055": 0.07835051546391752,
+      "mean_vz": -0.17533816397190094,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_102__A301_M_retargetted.npz",
+      "frames": 473,
+      "seconds": 3.933333333333333,
+      "speed_median": 0.3770068287849426,
+      "fraction_gt_055": 0.13771186440677965,
+      "mean_vz": -0.17519114911556244,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_102__A301_retargetted.npz",
+      "frames": 473,
+      "seconds": 3.933333333333333,
+      "speed_median": 0.3772754967212677,
+      "fraction_gt_055": 0.13771186440677965,
+      "mean_vz": -0.1751905381679535,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_103__A301_M_retargetted.npz",
+      "frames": 435,
+      "seconds": 3.6166666666666667,
+      "speed_median": 0.3532024323940277,
+      "fraction_gt_055": 0.052995391705069124,
+      "mean_vz": -0.17672090232372284,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_down_stop_R_103__A301_retargetted.npz",
+      "frames": 435,
+      "seconds": 3.6166666666666667,
+      "speed_median": 0.35346150398254395,
+      "fraction_gt_055": 0.052995391705069124,
+      "mean_vz": -0.17673714458942413,
+      "jog": false
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_001__A300_M_retargetted.npz",
+      "frames": 529,
+      "seconds": 4.4,
+      "speed_median": 0.5769984722137451,
+      "fraction_gt_055": 0.5378787878787878,
+      "mean_vz": -0.28441447019577026,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_001__A300_retargetted.npz",
+      "frames": 529,
+      "seconds": 4.4,
+      "speed_median": 0.5766696929931641,
+      "fraction_gt_055": 0.5397727272727273,
+      "mean_vz": -0.2844544053077698,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_002__A300_M_retargetted.npz",
+      "frames": 363,
+      "seconds": 3.0166666666666666,
+      "speed_median": 0.6231536865234375,
+      "fraction_gt_055": 0.7596685082872928,
+      "mean_vz": -0.4143555760383606,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_002__A300_retargetted.npz",
+      "frames": 363,
+      "seconds": 3.0166666666666666,
+      "speed_median": 0.6231167912483215,
+      "fraction_gt_055": 0.7596685082872928,
+      "mean_vz": -0.41437071561813354,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_003__A300_M_retargetted.npz",
+      "frames": 368,
+      "seconds": 3.058333333333333,
+      "speed_median": 0.6313262581825256,
+      "fraction_gt_055": 0.782016348773842,
+      "mean_vz": -0.40816184878349304,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_003__A300_retargetted.npz",
+      "frames": 368,
+      "seconds": 3.058333333333333,
+      "speed_median": 0.6313467025756836,
+      "fraction_gt_055": 0.782016348773842,
+      "mean_vz": -0.40819546580314636,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_102__A301_M_retargetted.npz",
+      "frames": 438,
+      "seconds": 3.6416666666666666,
+      "speed_median": 0.6225645542144775,
+      "fraction_gt_055": 0.6956521739130435,
+      "mean_vz": -0.40309685468673706,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_102__A301_retargetted.npz",
+      "frames": 438,
+      "seconds": 3.6416666666666666,
+      "speed_median": 0.6219258904457092,
+      "fraction_gt_055": 0.6956521739130435,
+      "mean_vz": -0.4031331241130829,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_103__A301_M_retargetted.npz",
+      "frames": 368,
+      "seconds": 3.058333333333333,
+      "speed_median": 0.6652765274047852,
+      "fraction_gt_055": 0.8719346049046321,
+      "mean_vz": -0.4584340751171112,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_103__A301_retargetted.npz",
+      "frames": 368,
+      "seconds": 3.058333333333333,
+      "speed_median": 0.6654523015022278,
+      "fraction_gt_055": 0.8719346049046321,
+      "mean_vz": -0.45841601490974426,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_104__A301_M_retargetted.npz",
+      "frames": 363,
+      "seconds": 3.0166666666666666,
+      "speed_median": 0.6653631329536438,
+      "fraction_gt_055": 0.8342541436464088,
+      "mean_vz": -0.45288628339767456,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_loop_R_104__A301_retargetted.npz",
+      "frames": 363,
+      "seconds": 3.0166666666666666,
+      "speed_median": 0.6652559041976929,
+      "fraction_gt_055": 0.8342541436464088,
+      "mean_vz": -0.4528810381889343,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_001__A300_M_retargetted.npz",
+      "frames": 352,
+      "seconds": 2.925,
+      "speed_median": 0.519851565361023,
+      "fraction_gt_055": 0.4672364672364672,
+      "mean_vz": -0.2524523138999939,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_001__A300_retargetted.npz",
+      "frames": 352,
+      "seconds": 2.925,
+      "speed_median": 0.5197475552558899,
+      "fraction_gt_055": 0.4672364672364672,
+      "mean_vz": -0.25247347354888916,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_002__A300_M_retargetted.npz",
+      "frames": 351,
+      "seconds": 2.9166666666666665,
+      "speed_median": 0.5532618761062622,
+      "fraction_gt_055": 0.5028571428571429,
+      "mean_vz": -0.25325605273246765,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_002__A300_retargetted.npz",
+      "frames": 351,
+      "seconds": 2.9166666666666665,
+      "speed_median": 0.5529690384864807,
+      "fraction_gt_055": 0.5028571428571429,
+      "mean_vz": -0.25330325961112976,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_003__A300_M_retargetted.npz",
+      "frames": 344,
+      "seconds": 2.8583333333333334,
+      "speed_median": 0.580305278301239,
+      "fraction_gt_055": 0.5393586005830904,
+      "mean_vz": -0.26331403851509094,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_003__A300_retargetted.npz",
+      "frames": 344,
+      "seconds": 2.8583333333333334,
+      "speed_median": 0.5804596543312073,
+      "fraction_gt_055": 0.5393586005830904,
+      "mean_vz": -0.26336321234703064,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_101__A301_M_retargetted.npz",
+      "frames": 443,
+      "seconds": 3.683333333333333,
+      "speed_median": 0.30376431345939636,
+      "fraction_gt_055": 0.45701357466063347,
+      "mean_vz": -0.22591878473758698,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_101__A301_retargetted.npz",
+      "frames": 443,
+      "seconds": 3.683333333333333,
+      "speed_median": 0.30427977442741394,
+      "fraction_gt_055": 0.45701357466063347,
+      "mean_vz": -0.22596322000026703,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_102__A301_M_retargetted.npz",
+      "frames": 539,
+      "seconds": 4.483333333333333,
+      "speed_median": 0.3934912085533142,
+      "fraction_gt_055": 0.3847583643122677,
+      "mean_vz": -0.21177208423614502,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_102__A301_retargetted.npz",
+      "frames": 539,
+      "seconds": 4.483333333333333,
+      "speed_median": 0.3932744860649109,
+      "fraction_gt_055": 0.3847583643122677,
+      "mean_vz": -0.2117929458618164,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_103__A301_M_retargetted.npz",
+      "frames": 465,
+      "seconds": 3.8666666666666667,
+      "speed_median": 0.3785149157047272,
+      "fraction_gt_055": 0.4331896551724138,
+      "mean_vz": -0.21652725338935852,
+      "jog": true
+    },
+    {
+      "file": "stairs/stairs_climbing_jog_down_stop_R_103__A301_retargetted.npz",
+      "frames": 465,
+      "seconds": 3.8666666666666667,
+      "speed_median": 0.37869858741760254,
+      "fraction_gt_055": 0.4331896551724138,
+      "mean_vz": -0.2165798842906952,
+      "jog": true
+    }
+  ]
+}

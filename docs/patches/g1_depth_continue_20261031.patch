@@ -1,0 +1,200 @@
+--- a/unitree_mujoco/simulate_python/config.py
++++ b/unitree_mujoco/simulate_python/config.py
+@@ -35,6 +35,12 @@
+ # Set False to use the original pelvis-base scene/model for other policies.
+ from pathlib import Path
+ import os
++# Must match the checkpoint's saved camera config. The 2026-10-30 run uses
++# continued rays (min_distance=.1, mesh_filter_max_hops=6, epsilon=1e-4).
++# Explicit legacy override for policies trained with rejected_hit_behavior=miss.
++DEPTH_REJECTED_HIT_BEHAVIOR = os.environ.get("SIM_DEPTH_HIT_MODE", "continue")
++if DEPTH_REJECTED_HIT_BEHAVIOR not in ("continue", "miss"):
++    raise ValueError("SIM_DEPTH_HIT_MODE must be 'continue' or 'miss'")
+ INSTINCT_PARITY = True
+ INSTINCTMJ_ROOT = Path(os.environ.get("INSTINCTMJ_ROOT", str(Path(__file__).resolve().parents[3] / "InstinctMJ")))
+ SYNC_SIM = True  # state/depth timestamps follow simulation time, not render time
+--- a/unitree_mujoco/simulate_python/depth_camera.py
++++ b/unitree_mujoco/simulate_python/depth_camera.py
+@@ -3,13 +3,14 @@
+ import numpy as np
+ import cv2
+ import mujoco
++import config
+ from depth_raycast import raycast
+ 
+ # ---------------------------------------------------------------------------
+ # Depth camera (ray casting, aligned with InstinctMJ GroupedRayCasterCamera)
+ # ---------------------------------------------------------------------------
+ # The policy was trained on InstinctMJ's g1_parkour_supermimic task
+-# (2026-10-27_02-05-58_supermimic).  The training camera is a torso-mounted
++# (2026-10-30_12-56-08_supermimic). The training camera is a torso-mounted
+ # pinhole ray caster (NoisyGroupedRayCasterCamera, convention=world):
+ #     frame      = torso_link
+ #     offset pos = (0.0487988662332928, 0.01, 0.4378029937970051)  # torso_link frame
+@@ -65,12 +66,16 @@
+ _DEPTH_GEOMGROUP = np.array([1, 1, 1, 0, 0, 0], dtype=np.uint8)
+ 
+ 
+-def capture_depth_mj_ray(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
+-    """64x36 ``distance_to_image_plane`` depth in metres (InstinctMJ legacy-depth convention).
++def capture_depth_mj_ray(model: mujoco.MjModel, data: mujoco.MjData,
++                         *, rejected_hit_behavior: str | None = None) -> np.ndarray:
++    """64x36 plane depth, using the policy's near-hit rejection convention.
+ 
+     The caller must hold ``locker``: this reads ``mj_data`` world poses and must
+     not race with ``mj_step``.
+     """
++    mode = rejected_hit_behavior or config.DEPTH_REJECTED_HIT_BEHAVIOR
++    if mode not in ("continue", "miss"):
++        raise ValueError(f"Unknown rejected_hit_behavior: {mode!r}")
+     bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, DEPTH_CAM_BODY)
+     if bid < 0:
+         raise RuntimeError(f"Body '{DEPTH_CAM_BODY}' not found for the depth camera")
+@@ -82,12 +87,13 @@
+ 
+     # Match Warp's back-face culling, including rays starting inside the head.
+     raycast(model, data, eye, vec, _DEPTH_GEOMGROUP, bid,
+-            _DEPTH_GEOMID, _DEPTH_DIST, _DEPTH_NORMALS)
++            _DEPTH_GEOMID, _DEPTH_DIST, _DEPTH_NORMALS,
++            min_distance=0.1 if mode == "continue" else 0.0)
+     # mj_multiRay returns the radial distance; Isaac reports the distance along
+     # the camera +X axis, i.e. radial * cos(off-axis angle).
+     depth = _DEPTH_DIST * _DEPTH_COS_CAM
+-    # Match legacy_depth=True in the Teleop Play task: reject near hits as
+-    # misses, but retain other body meshes. Only the camera parent is excluded.
++    # In continue mode the native query already traced past rejected near hits.
++    # In miss mode retain the legacy behavior for explicitly matched old policies.
+     depth[(_DEPTH_GEOMID < 0) | (_DEPTH_DIST <= 0.1) | (_DEPTH_DIST > DEPTH_RAY_MAX)] = DEPTH_RAY_MAX
+     return np.clip(depth, 0.0, DEPTH_RAY_MAX).reshape(DEPTH_RAW_H, DEPTH_RAW_W)
+ 
+--- a/unitree_mujoco/simulate_python/depth_raycast.py
++++ b/unitree_mujoco/simulate_python/depth_raycast.py
+@@ -21,7 +21,8 @@
+     ints = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
+     groups = np.ctypeslib.ndpointer(dtype=np.uint8, flags='C_CONTIGUOUS')
+     lib.instinct_depth_rays.argtypes = [ctypes.c_void_p, ctypes.c_void_p, doubles,
+-        doubles, groups, ctypes.c_int, ctypes.c_int, ctypes.c_double, ints, doubles, doubles]
++        doubles, groups, ctypes.c_int, ctypes.c_int, ctypes.c_double, ints, doubles, doubles,
++        ctypes.c_double, ctypes.c_int, ctypes.c_double]
+     lib.instinct_depth_rays.restype = None
+     return lib
+ 
+@@ -29,6 +30,8 @@
+ _LIB = _load()
+ 
+ 
+-def raycast(model, data, origin, directions, groups, excluded_body, geom, distance, normals):
++def raycast(model, data, origin, directions, groups, excluded_body, geom, distance, normals,
++            *, min_distance=0.0, max_filter_hops=6, epsilon=1e-4):
+     _LIB.instinct_depth_rays(model._address, data._address, origin, directions,
+-                            groups, excluded_body, len(distance), 2.5, geom, distance, normals)
++                            groups, excluded_body, len(distance), 2.5, geom, distance, normals,
++                            min_distance, max_filter_hops, epsilon)
+--- a/unitree_mujoco/simulate_python/depth_raycast.cpp
++++ b/unitree_mujoco/simulate_python/depth_raycast.cpp
+@@ -4,18 +4,28 @@
+ extern "C" void instinct_depth_rays(const mjModel* m, mjData* d,
+     const double* origin, const double* directions, const unsigned char* groups,
+     int excluded_body, int count, double cutoff, int* geom, double* dist,
+-    double* normals) {
++    double* normals, double min_distance, int max_filter_hops, double epsilon) {
+   mj_multiRay(m, d, origin, directions, groups, 1, excluded_body, geom, dist,
+               normals, count, cutoff);
+   for (int i=0; i<count; ++i) {
+     const double* v = directions + 3*i;
+     double* n = normals + 3*i;
+     double offset = 0;
+-    int hops = 0;
+-    while (geom[i]>=0 && m->geom_type[geom[i]]==mjGEOM_MESH &&
+-           v[0]*n[0]+v[1]*n[1]+v[2]*n[2]>=0) {
+-      if (++hops > 8) { geom[i] = -1; dist[i] = -1; break; }
+-      offset += dist[i]*(1.0+1e-6)+1e-9;
++    int backface_hops = 0, filter_hops = 0;
++    while (geom[i]>=0) {
++      const bool backface = m->geom_type[geom[i]]==mjGEOM_MESH &&
++                           v[0]*n[0]+v[1]*n[1]+v[2]*n[2]>=0;
++      const bool near_hit = min_distance > 0 && offset + dist[i] <= min_distance;
++      if (!backface && !near_hit) break;
++      if ((backface && ++backface_hops > 8) ||
++          (!backface && ++filter_hops > max_filter_hops)) {
++        geom[i] = -1; dist[i] = -1; break;
++      }
++      // Backface culling belongs to each ray query. Near-hit continuation
++      // mirrors GroupedRayCaster's epsilon/hop budget and total radial distance.
++      offset += backface ? dist[i]*(1.0+1e-6)+1e-9 : dist[i]+epsilon;
++      if (!backface) backface_hops = 0;
++      if (offset >= cutoff) { geom[i] = -1; dist[i] = -1; break; }
+       double p[3] = {origin[0]+offset*v[0], origin[1]+offset*v[1], origin[2]+offset*v[2]};
+       dist[i] = mj_ray(m, d, p, v, groups, 1, excluded_body, &geom[i], n);
+     }
+--- a/unitree_mujoco/simulate_python/unitree_mujoco.py
++++ b/unitree_mujoco/simulate_python/unitree_mujoco.py
+@@ -80,6 +80,9 @@
+ 
+ 
+ from depth_camera import capture_depth_mj_ray, img_process
++if config.ENABLE_DEPTH_RENDER:
++    print(f"[Depth] rejected_hit_behavior={config.DEPTH_REJECTED_HIT_BEHAVIOR} "
++          "(must match the deployed policy)", flush=True)
+ 
+ # ---------------------------------------------------------------------------
+ # Threads
+--- a/unitree_mujoco/simulate_python/test/test_instinct_alignment.py
++++ b/unitree_mujoco/simulate_python/test/test_instinct_alignment.py
+@@ -21,7 +21,7 @@
+ 
+ def check_depth_and_motor_boundary(model, data):
+     reference = json.loads(Path(__file__).with_name('instinct_depth_reference.json').read_text())
+-    depth = img_process(capture_depth_mj_ray(model, data))
++    depth = img_process(capture_depth_mj_ray(model, data, rejected_hit_behavior="miss"))
+     error = float(np.max(np.abs(depth - np.asarray(reference['depth'], dtype=np.float32))))
+     assert error < 1e-5, f'Depth differs from Warp reference: {error}'
+     rng = np.random.default_rng(7)
+--- /dev/null
++++ b/unitree_mujoco/simulate_python/test/test_depth_continue.py
+@@ -0,0 +1,24 @@
++"""Regression: near-hit continuation retains farther geometry and legacy mode."""
++import sys
++from pathlib import Path
++import mujoco
++import numpy as np
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
++from depth_raycast import raycast
++
++def cast(world, *, min_distance=.1, hops=6):
++ m=mujoco.MjModel.from_xml_string('<mujoco><worldbody>'+world+'</worldbody></mujoco>')
++ d=mujoco.MjData(m);mujoco.mj_forward(m,d)
++ g=np.zeros(1,np.int32);distance=np.zeros(1);normal=np.zeros((1,3))
++ raycast(m,d,np.zeros(3),np.array([1.,0.,0.]),np.ones(6,np.uint8),-1,g,distance,normal,
++         min_distance=min_distance,max_filter_hops=hops)
++ return int(g[0]),float(distance[0])
++near='<geom name="near" type="box" pos=".05 0 0" size=".01 .2 .2"/>'
++far='<geom name="far" type="box" pos="1 0 0" size=".01 .2 .2"/>'
++g,d=cast(near+far);assert g==1 and abs(d-.99)<1e-8,(g,d)
++g,d=cast(near+far,min_distance=0);assert g==0 and abs(d-.04)<1e-8,(g,d)
++g,d=cast(near+far,hops=1);assert g<0,(g,d)
++g,d=cast(near);assert g<0,(g,d)
++g,d=cast(near+'<geom type="box" pos="3 0 0" size=".01 .2 .2"/>');assert g<0,(g,d)
++g,d=cast(far);assert g==0 and abs(d-.99)<1e-8,(g,d)
++print('PASS: near-hit continuation, legacy hit, hop limit, no farther hit, range limit, unobstructed ray')
+--- a/unitree_rl_lab/deploy/robots/g1_29dof/config/config.yaml
++++ b/unitree_rl_lab/deploy/robots/g1_29dof/config/config.yaml
+@@ -66,8 +66,8 @@
+       Mimic_Dance_102: LT(2s) + down.on_pressed
+       Mimic_Gangnam_Style: LT(2s) + left.on_pressed
+ 
+-    # SuperMimic parkour policy (trained 2026-10-27, InstinctMJ)
+-    # exported -> /home/aimech/Project/unitree/InstinctMJ/logs/instinct_rl/g1_parkour_supermimic/2026-10-27_02-05-58_supermimic/exported
++    # SuperMimic parkour policy: 2026-10-30_12-56-08, model_230000 (continue depth)
++    # exported -> /home/aimech/Project/unitree/InstinctMJ/logs/instinct_rl/g1_parkour_supermimic/2026-10-30_12-56-08_supermimic/exported_230000
+     policy_dir: config/policy/parkour_supermimic1
+ 
+     # policy_dir: ../../../logs/rsl_rl/unitree_g1_29dof_velocity
+--- a/unitree_rl_lab/deploy/robots/g1_29dof/config/policy/parkour_supermimic1/params/deploy.yaml
++++ b/unitree_rl_lab/deploy/robots/g1_29dof/config/policy/parkour_supermimic1/params/deploy.yaml
+@@ -1,4 +1,4 @@
+-# SuperMimic parkour policy (trained 2026-10-27, InstinctMJ, torso-base popsicle model)
++# SuperMimic parkour policy (trained 2026-10-30, checkpoint 230000, continue depth, InstinctMJ, torso-base popsicle model)
+ # Policy joint order = MJCF tree order of g1_29dof_torsobase_popsicle.xml:
+ #   waist_pitch, waist_roll, waist_yaw, L_hip_pitch/roll/yaw, L_knee, L_ankle_pitch/roll,
+ #   R_hip_pitch/roll/yaw, R_knee, R_ankle_pitch/roll, L/R shoulder/elbow/wrist...

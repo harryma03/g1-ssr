@@ -1,0 +1,1287 @@
+SSR: Scaling Surefooted and Symmetric Humanoid
+Traversal to the Open World
+Ruiqi Yu1∗ Yiwen Wang1∗ Yuan Hao1 Jun Wu1 Qiuguo Zhu1†
+1Zhejiang University
+Figure 1: SSR scales surefooted and symmetric humanoid traversal to diverse open-world human environments.
+Driven by egocentric vision, the robot reliably traverses grassy slopes, stairs of varying sizes and structures,
+steps onto high platforms, and crosses wide gaps. Throughout long-horizon traversal, it maintains safe foot
+placement together with coordinated and natural whole-body motion.
+Abstract: Extending humanoid traversal to the open world is key to practical
+deployment in human environments, but remains challenging. The robot must
+use vision to ensure safe and reliable foot placement on heterogeneous terrain
+under highly dynamic motion, while producing coordinated, natural whole-body
+behaviors. We propose SSR, an efficient end-to-end framework for egocentric
+vision-based humanoid traversal that jointly learns these capabilities. SSR introduces imagined foothold guidance, which learns to model forthcoming swing-foot
+contacts and evaluates their support to guide pre-touchdown swings toward stable
+regions, reducing edge slips. It further employs equivariant latent-space symmetry
+augmentation to efficiently induce bilateral coordination under high-dimensional
+visual observations, and uses terrain-specific multi-discriminator motion priors to
+encourage human-like behavior across scenes. Extensive experiments show that
+SSR achieves safe, stable, and high-quality locomotion on diverse real-world terrains, including stairs with varied structures and extreme challenges such as wide
+gaps and high platforms, while enabling reliable long-horizon traversal in open
+outdoor environments. Project website: https://ssr-humanoid.github.io/.
+Keywords: Open-World Humanoid Traversal, Safe Foot Placement, Equivariant
+Symmetry Learning
+∗Equal contribution
+†Corresponding author
+arXiv:2605.30770v1 [cs.RO] 29 May 2026
+
+1 Introduction
+Open-world human environments require humanoids to traverse heterogeneous terrains with agile,
+stable, and natural whole-body motion, from everyday stairs to wide gaps, and high platforms [1].
+This demands that the robot perceive changing surroundings, place each step within safe support
+regions, and maintain coordinated, human-like behavior throughout long-horizon locomotion [2].
+Recent learning-based humanoid locomotion methods leverage onboard perception to adapt to terrain changes. Among them, policies conditioned on egocentric depth images are especially promising for dynamic real-world scenes, as they avoid explicit, noise-sensitive mapping [3, 4, 5, 6]. However, turning such perception into robust open-world traversal remains an open challenge. The
+policy must infer local terrain structure from visual cues and convert this understanding into reliable foothold decisions. This is critical for flat-footed humanoids, since stepping near terrain
+edges sharply reduces the available support area and increases the risk of slips or falls. Beyond safety, traversal in human environments also requires coordinated, controllable, and natural
+whole-body motion. Prior work often introduces symmetry priors [7, 8, 9] or human-motion imitation [10, 11, 12], yet integrating them into egocentric-vision policies can be inefficient and brittle.
+High-dimensional visual observations make symmetry learning computationally expensive, while
+terrain-dependent dynamics can destabilize a shared human-like style prior. Overall, an efficient
+framework that jointly enables safe foot-placement behavior, symmetric and natural whole-body
+motion, and robust traversal across diverse terrains under vision is still lacking.
+To address these challenges, we propose SSR, a unified single-stage end-to-end reinforcement learning (RL) framework for vision-based humanoid traversal in complex real-world environments. SSR
+learns directly from egocentric depth and proprioception to jointly acquire reliable foot placement
+and high-quality whole-body motion, coupling gait symmetry with human-like behavior.
+For safe and accurate foot placement, we first introduce imagined foothold guidance during training.
+It learns to model forthcoming swing-foot contacts and evaluates their local support before touchdown, converting sparse contact-time safety assessment into dense predictive guidance. Unlike prior
+methods that assess foothold safety only at or after contact, leaving swing-phase actions with delayed feedback [3, 4, 13], this imagined interaction enables the policy to steer the foot early toward
+flat and well-supported regions, thereby reducing edge contacts, slips, and falls.
+To efficiently acquire coordinated whole-body motion, we develop equivariant latent-space symmetry augmentation. It applies mirror transformations to compact latent representations rather than
+high-dimensional visual observations. Compared with input-level augmentation and symmetry regularization, as well as strict equivariant architectures [8, 9, 14], this strategy reduces the overhead of
+symmetry learning for vision-based policies while preserving flexibility for exploration. We further
+incorporate a terrain-specific multi-discriminator adversarial motion prior [15] to capture terrainconditioned styles and maintain human-like motion across scenes.
+We evaluate SSR in diverse environments. As shown in Fig. 1, the robot robustly traverses slopes,
+rough ground, and stairs with varied structures. It can climb onto platforms up to 45 cm high,
+about 1.6× its shank length, and cross gaps as wide as 90 cm. More importantly, these capabilities
+transfer to complex outdoor scenes and support reliable long-horizon locomotion with precise foot
+placement, strong bilateral coordination, robust controllability, and natural motion.
+In summary, our main contributions are as follows:
+1. We present a novel single-stage training framework that jointly learns safe, symmetric, and
+human-like motion for vision-based humanoid traversal in diverse environments.
+2. We introduce imagined foothold guidance, which learns foot-contact foresight, providing dense
+swing-phase signals for timely correction of unsafe landing decisions and robust foot placement.
+3. We develop equivariant latent-space augmentation for efficient symmetry learning, and combine
+it with terrain-specific style priors to jointly improve whole-body motion quality.
+4. We validate the learned policy through extensive indoor and outdoor experiments, demonstrating
+agile and reliable humanoid locomotion over heterogeneous and challenging open-world terrains.
+
+2 Related Work
+Learning Perceptive Humanoid Locomotion. Data-driven RL has advanced humanoid locomotion under complex contact dynamics and environmental variation [1, 16, 17], and exteroceptive
+sensing lets controllers adapt to terrain before touchdown. Earlier methods construct height maps
+from LiDAR and odometry [18, 19, 20, 21], but depend on accurate localization and are sensitive to
+latency, drift, limited update rates, and occlusion. Recent approaches infer terrain directly from egocentric depth images [3, 4, 5, 22, 23], reducing reliance on mapping. However, many vision-based
+humanoid systems still target structured settings or require multi-stage pipelines, expert distillation,
+or dedicated depth modeling and augmentation [5, 17, 24, 25, 26]. In contrast, we learn a unified
+traversal policy from egocentric vision in a single-stage framework for diverse unstructured terrains.
+Safe Foot Placement. Classical footstep control decomposes locomotion into perception, planning, and tracking [27, 28, 29]. While effective in specific settings, they rely on hand-crafted design and conservative assumptions. RL-based methods learn foot placement end to end by tracking
+planner-generated footholds [30, 31, 32, 33] or penalizing unsafe landing regions [3, 4, 13, 34]. Yet
+these signals are often sparse, appearing only at or after contact, weakening swing-phase guidance
+and training efficiency [16, 35]. Liu et al. [25] densify learning by swing-trajectory tracking, but still
+depend on rule-based foothold generation and focus on stairs. Zhu et al. [36] reward derived foothold
+actions to improve landing quality. We learn to imagine future footholds during swing, assessing
+support before touchdown to guide flatter, safer landings without planners or edge detection.
+Symmetry Learning in Legged Locomotion. High-quality humanoid traversal requires coordinated bilateral motion. Prior work exploits morphological symmetry via data augmentation or regularization [8, 9, 14, 37], but under visual inputs with short-term memory, these methods require
+mirrored forward passes on high-dimensional inputs or mirrored hidden-state rollout, increasing
+computational and memory cost. Strictly equivariant architectures reduce this overhead [7], but may
+limit symmetry breaking near neutral states for gait exploration [38]. We use an equivariant encoder
+to move augmentation into latent space, balancing efficiency and flexibility in symmetry learning.
+3 Method
+Our goal is safe and high-quality humanoid traversal over diverse unstructured terrains directly from
+proprioception and raw depth in a unified, efficient framework. SSR achieves this with imagined
+foothold guidance for dense pre-contact swing correction (Sec. 3.2), equivariant latent-space symmetry augmentation for efficient bilateral gait learning via compact latent mirroring (Sec. 3.3), and
+cross-terrain motion priors for human-like whole-body behavior (Sec. 3.4). Fig. 2 summarizes SSR.
+3.1 Single-Stage Learning of Generalizable Traversal Skills
+We formulate humanoid locomotion as a partially observable Markov decision process (POMDP)
+and optimize the policy with PPO [39] under an asymmetric actor-critic architecture [40].
+Observations and Action. At timestep t, the policy receives proprioceptive and visual inputs. The
+proprioception op
+t ∈ R72 includes base angular velocity ωt, projected gravity gt, velocity commands
+ut, joint positions θt, joint velocities ˙θt, and previous action at−1. We stack a short history op
+t−h+1:t
+to reduce partial observability. Together with the depth image It ∈ R36×36, this forms the policy
+observation ot = (op
+t−h+1:t, It), which maps to actuated joint position targets at ∈ R21. The critic
+additionally uses privileged information, including ground-truth base velocity vt, foot velocities vf
+t ,
+contact states ct, limb positions ph
+t and pf
+t , and height maps around the feet and body, Hf
+t and Hb
+t .
+Policy Architecture. Our policy comprises a recurrent cross-modal encoder, a motion-state estimator, and a MoE actor [41, 42]. The encoder extracts compact robot-environment context for environmental awareness and adaptability [43, 44]. It encodes the image with a convolutional neural
+network (CNN) and temporal proprioception with a multi-layer perceptron (MLP), then fuses them
+with a gated recurrent unit (GRU) into a latent representation with three heads, ˆzt = [ˆzf
+t , ˆzb
+t , ˆzp
+t ]⊤.
+Here, ˆzf
+t and ˆzb
+t capture foot- and base-centric terrain geometry and decode ˆHf
+t and ˆHb
+t [45], while
+ˆzp
+t , learned with a variational autoencoder (VAE), predicts next proprioception ˆop
+t+1 to model system dynamics [40]. A separate MLP estimator predicts base velocity ˆvt from temporal proprioception. During training, they are optimized with a hybrid prediction loss. We further impose mirror
+
+Figure 2: Overview of the SSR framework. The policy combines a recurrent equivariant encoder, an estimator, and a MoE actor to learn unified traversal across terrains from egocentric depth images and temporal
+proprioception. During training, SSR learns surefooted, symmetric, and human-like motion through three
+mechanisms: (a) imagined foothold guidance for dense pre-contact swing correction, (b) equivariant latent
+augmentation for efficient symmetry learning, and (c) terrain-specific multi-discriminator AMP.
+equivariance on the encoder to support symmetry learning in Sec. 3.3. The actor takes current proprioception, ˆvt, and ˆzt as input, allowing one policy to represent terrain-dependent motion modes.
+Reward Functions. We group the objective into rl for task-oriented objectives, rf for foothold
+guidance, and rs for human-like motion style. We use three critics to improve estimation of corresponding value functions [46, 47]. See detailed reward definitions in Appendix A.3.
+3.2 Imagined Foothold Guidance for Foresighted Foot Placement Correction
+Imagining Future Footholds During Swing. During training, a foothold imagination model
+learns to map privileged state st and action at to a prospective contact distribution ˆFt = { ˆFi,t}2
+i=1.
+For foot i, ˆFi,t = (ˆμi,t, ˆσi,t) parameterizes a Gaussian imagined-contact distribution in the current
+base frame: qi,t(p) = N (p; ˆμi,t, (ˆσi,t)2I), where ˆμi,t ∈ R2 denotes the anticipated contact location and ˆσi,t ∈ R captures uncertainty. This probabilistic form yields smoother support estimates
+over the imagined landing region. The supervision target p∗
+i,t is foot i’s first valid future contact
+location, expressed in base frame. We train the model with the Gaussian negative log-likelihood:
+Lpred = −
+2X
+i=1
+logqi,t(p∗
+i,t) ∝
+2X
+i=1
+( ||p∗
+i,t − ˆμi,t||2
+2
+2(ˆσi,t)2 + 2logˆσi,t). (1)
+Early in training, unstable gaits produce noisy future-contact targets. We therefore use terrain level
+as a reliability proxy and enable pre-contact guidance beyond a preset curriculum level.
+Figure 3: Imagined foothold guidance. We measure support deficiency over a sole-sized terrain patch. During
+swing, a foothold imagination model anticipates futurecontact distributions for pre-contact dense guidance.
+Guiding Safer Swings Before Touchdown.
+Given the imagined landing distribution, we
+form the guidance signal by measuring the
+unsupported fraction within a sole-covered
+region. Let Hf (p) = {hk(p)}n
+k=1 denote the
+height map of a 22.5 cm ×10 cm sole patch
+centered at p ∈ R2, sampled every 2.5 cm.
+Here, hk(p) is the terrain height at p + δk
+and δk is the k-th offset. We define support
+deficiency at foothold p as:
+ρ(p) = 1 − 1
+n
+nX
+k=1
+1{[hf (p) − hk(p)] < ϵh}, (2)
+where hf (p) is the sole height. For imagined pre-contact locations, we use hf (p) = maxk hk(p).
+Larger ρ(p) indicates less support overlap, often near terrain edges or suspended regions. As each
+foot alternates between stance and swing, we instantiate this foothold guidance in the RL objective:
+rf
+t = exp(−(
+2X
+i=1
+˜ρi,t)2/σf ), ˜ρi,t = ci,tρ(pi,t) + (1 − ci,t)Ep∼qi,t ρ(p), (3) where ci,t indicates whether foot i is in stance. Stance feet are evaluated at current contacts, while
+swing feet use expected deficiency under the imagined-contact distribution qi,t, approximated with
+discrete Gaussian-weighted samples. This formulation converts touchdown-only safety signals into
+dense pre-contact guidance, encouraging earlier foot-placement correction before touchdown.
+3.3 Efficient Symmetry Learning with Equivariant Latent-Space Augmentation
+Input-level symmetry augmentation is costly for visual recurrent policies, as each mirrored sample
+entails re-encoding the depth image and rolling out a mirrored memory state. We instead encode the
+original observation once and augment the compact actor input. The key requirement is a mirrorequivariant encoder, so that mirroring the latent is equivalent to encoding the mirrored observation.
+Mirror Transformations. Let Mo, Ms, and Ma denote mirror transformations for actor observation, privileged state, and action. Since oa
+t = [op
+t , ˆvt, ˆzt]⊤, Mo combines the physical proprioceptive and velocity transforms Mp and Mv with the latent transform Mc. For latent variables
+without predefined mirror signs, we impose a symmetry-structured representation: each head ˆz(k)
+t ,
+k ∈ {f, b, p}, is organized as paired left-right channel groups, and Mc swaps the two groups. Detailed component-wise rules are listed in Appendix B.1.
+Figure 4: Equivariant latent-space augmentation. We form symmetry-structured inputs
+and build the encoder from equivariant linear
+and convolutional layers, allowing each latent
+head to be mirrored by Mc.
+Equivariant Latent Encoding. To make this latent
+transform valid, the encoder must map mirrored observations to mirrored latents. We first organize its inputs
+into symmetry-structured form: a fixed operator T reorganizes temporal proprioception as ¯op
+t = T (op
+t−h+1:t),
+while the first CNN layer lifts the image into paired
+channels. Inspired by Cesa et al. [48], we then implement the MLP, CNN, and GRU with equivariant linear
+or convolutional layers. For each head E(k)
+ϕ ,
+E(k)
+ϕ (Mc ¯op
+t , M2DIt) = McE(k)
+ϕ (¯op
+t , It), (4)
+where M2D denotes horizontal reflection. Thus, the encoder compresses original inputs into a low-dimensional
+latent that supports channel-swap mirroring. Appendix B.2 gives the construction and proof.
+Latent-Space Symmetry Augmentation. During training, the encoder runs only on the original
+observation. We then mirror the compact actor observation, privileged state, and action: oa,g
+t =
+Mooa
+t , sg
+t = Msst, and ag
+t = Maat. This gives a mirrored trajectory τ g = (oa,g
+0 , sg
+0, ag
+0, r0 . . .),
+which is appended to the original rollout τ for PPO updates [8]. Compared with input-level augmentation, this avoids mirrored image encoding and recurrent hidden-state rollout, reducing memory and
+time while retaining flexible symmetry learning.
+3.4 Cross-Terrain Motion Priors with Multiple Discriminators
+To encourage terrain-appropriate motion style, we employ multiple discriminators [15], one for
+each terrain type i. Each Di models terrain-specific reference motion style from a five-frame history
+ψt, where each frame samp
+t ∈ R63 contains projected gravity, base linear and angular velocities,
+joint positions and velocities, and limb positions. Following AMP [10], Di is trained to distinguish
+reference from policy motions and produce a style reward that encourages terrain-appropriate natural
+behavior. We collect motion datasets for each terrain type. See details in Appendix A.8.
+4 Experiments
+4.1 Experimental Setup
+We evaluate SSR in extensive simulation and real-world experiments to answer three questions: (1)
+Can it learn a unified policy for high-performance traversal over diverse challenging terrains? (2)
+Do the key designs improve motion quality and learning efficiency? (3) Can it transfer zero-shot to
+unseen open-world scenes with long-horizon robustness and generalization?
+Training Environment. We perform single-stage training in Isaac Gym [49] with 4,096 AgiBot
+X2 humanoids on an NVIDIA RTX 4090 for about 20k iterations. We use NVIDIA Warp [50] to
+render deployment-consistent depth with terrain and self-occlusion. See Appendices A and C.
+
+Figure 5: Traversal performance across terrains and difficulty levels in simulation. Top row compares SSR with
+prior methods, and bottom row reports ablation results. ⋆ denotes difficulties beyond the training curriculum.
+Onboard Implementation. On the real robot, a waist-mounted Intel RealSense D435i captures
+forward-facing depth at 60 Hz. Images are downsampled and cropped from 640 × 360 to 36 × 36.
+An onboard Jetson AGX Orin runs network inference and outputs actions at 50 Hz.
+Compared Baselines. We compare SSR with two perceptive baselines: (1) HPL [3], a multi-stage
+egocentric vision parkour method; and (2) PIM [18], a single-stage height-map traversal method
+with a hybrid internal model. We further consider ablations: (3) NoFoothold removes foothold
+guidance rf ; (4) NoImgn removes the imagination branch and keeps only the contact-time support
+assessment in rf ; (5) NoSym disables data augmentation and uses a non-equivariant encoder; (6)
+InpSym applies input-level mirroring with a non-equivariant encoder; as its peak memory exceeds
+24 GB, this baseline alone was trained on a 48 GB RTX 4090; (7) NoStyle removes the AMP style
+reward rs; and (8) SglDisc replaces multiple terrain-specific discriminators with a shared one.
+Evaluation Metric and Protocol. We use success rate, defined as the percentage of trials that
+complete a 20 s traversal without termination, as the primary metric of traversability. In simulation,
+each method is evaluated over 1,000 randomized trials per terrain under a 1.0 m/s forward command.
+4.2 Simulation Results
+Overall Traversal Performance. Fig. 5 shows that SSR outperforms all baselines. It maintains
+near-100% success across all training difficulties, even on the hardest stairs, where a 22 cm foot
+has only a 3 cm support margin. It also traverses a 90 cm gap and a 45 cm platform beyond the
+curriculum range, demonstrating strong geometric adaptability and extrapolation. By contrast, HPL
+and PIM degrade rapidly as difficulty increases, suggesting that sparse or indirect foothold guidance
+is insufficient for precise foothold learning in these settings. Ablation results show that all SSR
+components matter, with the largest drops in NoFoothold and NoImgn, highlighting the importance
+of reliable foot placement for stable traversal.
+Safer Foot Placement via Imagined Foothold Guidance. We evaluate safe foot placement with
+two metrics: safe foothold rate (SFR), the fraction of footholds with support ratio above 75%, and
+mean support ratio (MSR), averaged over footholds. The support ratio is one minus support deficiency in Sec. 3.2. As shown in Fig. 6, SSR achieves the highest SFR on all terrains, indicating
+consistently safer contacts. Even on terrains requiring precise landing such as stairs down and gap, it
+concentrates footholds within valid support regions. The checkpoint-wise MSR curves further show
+SSR reaches 75% earliest, reflecting better learning efficiency. In contrast, NoFoothold produces
+more aggressive gaits and the lowest safety. NoImgn uses only contact-time assessment, so swing
+correction is often delayed until the foot nears the ground and contacts remain edge-biased. These
+Figure 6: Ablation study of safe foot placement learning. (a) Foothold distributions on stairs down and gap,
+smoothed with kernel density estimation (KDE). For each terrain, (b) the safe foothold rate (SFR); and (c) the
+mean support ratio (MSR) versus training iterations, evaluated using checkpoints saved every 100 iterations,
+with the dashed line marking the first point at which the MSR reaches 75%.
+
+Figure 7: Ablation study of symmetry learning. (a) Trajectories under eight linear-velocity and two in-place
+yaw-rate commands. (b) SSR shows either-leg-led traversal on gaps and platforms, indicating bilateral balance.
+(c) Training-time curves of episodic return and maximum-terrain-level reach rate, with peak GPU memory.
+results show that guidance from imagined future contacts improves credit assignment for swingphase decisions, yields consistently supported landings, and accelerates safe traversal learning.
+Bilateral Coordination via Efficient Latent-Space Symmetry Augmentation. Fig. 7(a),(b)
+shows that symmetry augmentation improves controllability and bilateral coordination. With eightdirection velocity commands, SSR tracks more accurately and, under bidirectional yaw-rate commands, stays more localized during in-place turning, with nearly mirror-symmetric trajectories.
+NoSym instead accumulates drift and left-right imbalance, revealing direction-dependent biases and
+fixed lead-leg dominance. In contrast, SSR supports both left- and right-foot-led traversal, indicating stronger bilateral skill acquisition. Fig. 7(c) further evaluates training efficiency. Compared
+with InpSym, SSR achieves higher returns within the same training time, reaches maximum difficulty earlier, and reduces GPU memory from 28.8 GB to 23.7 GB (18%), making training feasible
+on one RTX 4090. This gain comes from mirroring a compact latent rather than high-dimensional
+inputs, avoiding extra encoding passes and hidden-state rollouts. Overall, equivariant latent-space
+augmentation scales symmetry-driven high-quality locomotion to visual recurrent policy learning.
+Method Stairs Up Stairs Down Gap High Platform
+AP (W) PFCF (N) AP (W) PFCF (N) AP (W) PFCF (N) AP (W) PFCF (N)
+SSR 381.3±5.4 507.7±12.6 342.4±8.6 519.2±19.3 214.4±5.7 463.4±15.3 253.0±6.3 480.4±14.9
+NoStyle 451.6±10.1 538.5±13.5 371.4±43.5 555.5±21.5 317.0±6.5 518.1±16.6 292.3±6.3 508.7±16.4
+SglDisc 391.8±5.9 544.7±9.7 345.3±24.3 549.4±23.4 241.1±7.4 481.8±14.7 258.2±5.9 505.8±16.4
+Table 1: Ablation study of human-like motion, measured by average power
+(AP) and peak foot contact force (PFCF). Results are reported as mean±std.
+Human-Like Motion via
+Terrain-Specific Style Priors. Human-like legged locomotion is associated with
+low mechanical cost and
+smooth contacts [51, 52].
+We therefore report average
+power and peak foot contact force as motion-quality proxies. Table 1 shows that SSR achieves the
+best overall metrics, with more harmonious whole-body motion, including a more natural arm swing
+and softer impacts, suggesting that the terrain-specific discriminators provide motion priors better
+aligned with terrain dynamics. Fig. 8 illustrates these natural motions across terrains.
+4.3 Real-World Results
+Lab-Level Evaluation. We evaluate SSR’s sim-to-real transfer via zero-shot deployment on the
+real robot. Table 2 shows high success rates on all terrains, including unseen 90 cm gap and 45
+cm platform, close to simulation. To the best of our knowledge, these settings are among the most
+challenging real-world terrain levels reported for a single traversal policy. Fig. 8 shows consistently
+Figure 8: Key frames of zero-shot real-world lab-level deployment.
+SSR enables stair traversal, 90 cm gap crossing, and 45 cm platform
+climbing with safe foot placement and natural whole-body motion.
+Terrain Settings Success Rate
+Standard Settings
+Stairs Up 15 / 30 cm 100.0% (20/20)
+Stairs Down 15 / 30 cm 100.0% (20/20)
+Gap 80 cm 95.0% (19/20)
+Platform 40 cm 100.0% (20/20)
+Hard Settings
+Gap-H 90 cm ⋆ 85.0% (17/20)
+Platform-H 45 cm ⋆ 95.0% (19/20)
+Table 2: Real-world lab-level traversal performance. Success rates are
+computed over 20 trials per terrain.
+
+Figure 9: (a) The humanoid completes a 1.3 km, 40 min open-world traversal in an industrial heritage park,
+reliably crossing stairs of varying sizes, high platforms, rough ground, and grassy slopes. We further test
+robustness to (b) external disturbances, including wheeled-trolley shaking and pushes on descending stairs, and
+(c) visual occlusions from tall grass. (d) Zero-shot transfer to OOD terrains, including perforated grid flooring,
+a slippery trolley, movable forklift pallets, narrow 1.3 m-wide open-riser stairs, and spiral stairs.
+precise footholds on flat support regions, coordinated gait, and natural whole-body behavior, jointly
+improving traversal reliability and motion quality.
+Outdoor Deployment. We validate SSR in extensive outdoor environments, as shown in Fig. 1
+and Fig. 9. In an outdoor industrial-park route, the robot completes a continuous 1.3 km traversal
+across diverse terrains without a reset or misstep, maintaining safe and coordinated locomotion
+over 40 min. Fig. 9(b)–(d) further presents three qualitative stress tests. Perturbation Recovery:
+the robot remains stable under horizontal and torsional shaking; when pushed from behind during
+stair descent, it still lands on the flat tread, showing timely and accurate foothold decisions under
+limited response time. Visual Occlusion Adaptation: under grass-induced occlusion, it shows no
+obvious gait degradation and actively steers away from poorly observed regions. Zero-Shot Outof-Distribution (OOD) Generalization: despite no prior exposure to perforated grids, slippery
+trolleys, or movable pallets during training, the policy traverses them stably. On narrow open-riser
+stairs and spiral stairs, it handles visual interference from holes and handrails, avoids sidewalls that
+could trap the feet, and adapts to varying stair widths, showing strong open-world generalization.
+Cross-Platform Validation. To evaluate embodiment-level applicability, we instantiate SSR on a
+full-size DEEP Robotics DR02 humanoid. Despite major differences from AgiBot X2, Appendix E
+reports high DR02 success rates, suggesting that SSR is not tied to a single humanoid platform.
+5 Conclusion
+In this paper, we present SSR, a unified humanoid traversal framework that maps egocentric vision
+to stable, high-quality whole-body locomotion over diverse open-world terrains. Through imagined
+foothold guidance, SSR models forthcoming foot-terrain contacts to steer foresighted swing-phase
+foot-placement correction, enabling precise stepping in dynamic, complex settings. Our framework also leverages equivariant latent-space symmetry augmentation to efficiently learn bilateral
+coordination, while terrain-specific multi-discriminator AMP further encourages consistently natural motion across terrains. Extensive experiments demonstrate that SSR generalizes surefooted,
+symmetric, and human-like traversal to a broad spectrum of challenging scenarios, supporting reliable long-horizon real-world deployment.
+6 Limitations and Future Work
+While SSR traverses diverse terrains effectively, several limitations remain. First, its fixed forwardfacing depth camera limits perceptual coverage, making omnidirectional traversal challenging. Future work may incorporate multi-view sensing or active viewpoint adjustment. Second, although
+SSR is robust to visual occlusions and several outdoor OOD terrains, severe depth-sensing failures,
+such as specular reflections under strong sunlight, can still distort local geometry. Integrating more
+robust perceptual embeddings may mitigate this issue. Third, SSR mainly focuses on foot-ground
+interaction, leaving upper-body contacts underexplored. Extending the framework to multi-contact
+skills and richer human demonstrations could further expand humanoid mobility.
+
+Acknowledgments
+We thank Qianshi Wang for assistance with the real-world experiments, and gratefully acknowledge
+AgiBot and DEEP Robotics for providing hardware support. This work was supported in part by the
+“Leading Goose” R&D Program of Zhejiang under Grant 2023C01177, the National Key R&D Program of China under Grant 2022YFB4701502, and the 2035 Key Technological Innovation Program
+of Ningbo City under Grant 2024Z300.
+References
+[1] I. Radosavovic, S. Kamat, T. Darrell, and J. Malik. Learning humanoid locomotion over challenging terrain. arXiv preprint arXiv:2410.03654, 2024.
+[2] K. Bonnen, J. S. Matthis, A. Gibaldi, M. S. Banks, D. M. Levi, and M. Hayhoe. Binocular
+vision and the control of foot placement during walking in natural terrain. Scientific reports,
+11(1):20881, 2021.
+[3] Z. Zhuang, S. Yao, and H. Zhao. Humanoid parkour learning. In Conference on Robot Learning (CoRL), 2024.
+[4] S. Zhu, Z. Zhuang, M. Zhao, K.-Y. Lee, and H. Zhao. Hiking in the wild: A scalable perceptive
+parkour framework for humanoids. arXiv preprint arXiv:2601.07718, 2026.
+[5] W. Sun, Y. Su, L. Huang, A. Zhang, D. Wei, M. San, D. Tian, E. Cao, F. Yan, E. Xie, et al.
+Now you see that: Learning end-to-end humanoid locomotion from raw pixels. arXiv preprint
+arXiv:2602.06382, 2026.
+[6] J. Sun, G. Han, P. Sun, W. Zhao, J. Cao, J. Wang, Y. Guo, and Q. Zhang. Dpl: Depthonly perceptive humanoid locomotion via realistic depth synthesis and cross-attention terrain
+reconstruction. arXiv preprint arXiv:2510.07152, 2025.
+[7] B. Nie, Y. Zhang, R. Jin, Z. Cao, H. Lin, X. Yang, and Y. Gao. Coordinated humanoid robot
+locomotion with symmetry equivariant reinforcement learning policy. In Proceedings of the
+AAAI Conference on Artificial Intelligence, volume 40, pages 18523–18531, 2026.
+[8] M. Mittal, N. Rudin, V. Klemm, A. Allshire, and M. Hutter. Symmetry considerations for
+learning task symmetric robot policies. In 2024 IEEE International Conference on Robotics
+and Automation (ICRA), pages 7433–7439. IEEE, 2024.
+[9] Z. Su, X. Huang, D. Ordo˜nez-Apraez, Y. Li, Z. Li, Q. Liao, G. Turrisi, M. Pontil, C. Semini,
+Y. Wu, et al. Leveraging symmetry in rl-based legged locomotion control. In 2024 IEEE/RSJ
+International Conference on Intelligent Robots and Systems (IROS), pages 6899–6906. IEEE,
+2024.
+[10] X. B. Peng, Z. Ma, P. Abbeel, S. Levine, and A. Kanazawa. Amp: Adversarial motion priors
+for stylized physics-based character control. ACM Transactions on Graphics (ToG), 40(4):
+1–20, 2021.
+[11] A. Tang, T. Hiraoka, N. Hiraoka, F. Shi, K. Kawaharazuka, K. Kojima, K. Okada, and M. Inaba.
+Humanmimic: Learning natural locomotion and transitions for humanoid robot via wasserstein
+adversarial imitation. In 2024 IEEE International Conference on Robotics and Automation
+(ICRA), pages 13107–13114. IEEE, 2024.
+[12] Q. Zhang, P. Cui, D. Yan, J. Sun, Y. Duan, G. Han, W. Zhao, W. Zhang, Y. Guo, A. Zhang,
+et al. Whole-body humanoid robot locomotion with human reference. In 2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), pages 11225–11231. IEEE,
+
+[13] X. Cheng, K. Shi, A. Agarwal, and D. Pathak. Extreme parkour with legged robots. In 2024
+IEEE International Conference on Robotics and Automation (ICRA), pages 11443–11450.
+IEEE, 2024.
+[14] C. Zhang, W. Xiao, T. He, and G. Shi. Wococo: Learning whole-body humanoid control with
+sequential contacts. In Conference on Robot Learning (CoRL), 2024.
+[15] E. Vollenweider, M. Bjelonic, V. Klemm, N. Rudin, J. Lee, and M. Hutter. Advanced skills
+through multiple adversarial motion priors in reinforcement learning. In 2023 IEEE International Conference on Robotics and Automation (ICRA), pages 5120–5126. IEEE, 2023.
+[16] H. Wang, Z. Wang, J. Ren, Q. Ben, T. Huang, W. Zhang, and J. Pang. Beamdojo: Learning
+agile humanoid locomotion on sparse footholds. In Robotics: Science and Systems (RSS),
+2025.
+[17] Z. Wu, X. Huang, L. Yang, Y. Zhang, K. Sreenath, X. Chen, P. Abbeel, R. Duan, A. Kanazawa,
+C. Sferrazza, et al. Perceptive humanoid parkour: Chaining dynamic human skills via motion
+matching. arXiv preprint arXiv:2602.15827, 2026.
+[18] J. Long, J. Ren, M. Shi, Z. Wang, T. Huang, P. Luo, and J. Pang. Learning humanoid locomotion with perceptive internal model. In 2025 IEEE International Conference on Robotics and
+Automation (ICRA), pages 9997–10003. IEEE, 2025.
+[19] X. Cui, L. Feng, Y. Zhou, H. Han, Z. Liu, and H. Wang. Pilot: A perceptive integrated low-level
+controller for loco-manipulation over unstructured scenes. arXiv preprint arXiv:2601.17440,
+2026.
+[20] S. Ma, H. Chen, Z. Xu, Y. Zhao, K. Wu, R. Yang, L. Zou, Z. Gan, and W. Ding. Cmoe:
+Contrastive mixture of experts for motion control and terrain adaptation of humanoid robots.
+arXiv preprint arXiv:2603.03067, 2026.
+[21] J. He, C. Zhang, F. Jenelten, R. Grandia, M. B¨acher, and M. Hutter. Attention-based map
+encoding for learning generalized legged locomotion. Science Robotics, 10(105):eadv3604,
+2025.
+[22] D. Wang, X. Wang, X. Liu, J. Shi, Y. Zhao, C. Bai, and X. Li. More: Mixture of residual experts
+for humanoid lifelike gaits learning on complex terrains. arXiv preprint arXiv:2506.08840,
+2025.
+[23] Z. Zhuang, S. Zhu, M. Zhao, and H. Zhao. Deep whole-body parkour. arXiv preprint
+arXiv:2601.07701, 2026.
+[24] Q. Zhang, G. Han, J. Sun, W. Zhao, C. Sun, J. Cao, J. Wang, Y. Guo, and R. Xu. Distillationppo: A novel two-stage reinforcement learning framework for humanoid robot perceptive locomotion. In 2025 IEEE/RSJ International Conference on Intelligent Robots and Systems
+(IROS), pages 2916–2922. IEEE, 2025.
+[25] Y. Liu, T. Yu, H. Song, H. Zhu, N. Hu, Y. Hao, X. Yao, X. Zang, H. Chen, and J. Zhao.
+Faststair: Learning to run up stairs with humanoid robots. arXiv preprint arXiv:2601.10365,
+2026.
+[26] N. Rudin, J. He, J. Aurand, and M. Hutter. Parkour in the wild: Learning a general and
+extensible agile locomotion policy using multi-expert distillation and rl fine-tuning. arXiv
+preprint arXiv:2505.11164, 2025.
+[27] C. Mastalli, I. Havoutis, M. Focchi, D. G. Caldwell, and C. Semini. Motion planning for
+quadrupedal locomotion: Coupled planning, terrain mapping, and whole-body control. IEEE
+Transactions on Robotics, 36(6):1635–1648, 2020.
+
+[28] A. Agrawal, S. Chen, A. Rai, and K. Sreenath. Vision-aided dynamic quadrupedal locomotion
+on discrete terrain using motion libraries. In 2022 International Conference on Robotics and
+Automation (ICRA), pages 4708–4714. IEEE, 2022.
+[29] S. Fahmi, V. Barasuol, D. Esteban, O. Villarreal, and C. Semini. Vital: Vision-based terrainaware locomotion for legged robots. IEEE Transactions on Robotics, 39(2):885–904, 2022.
+[30] V. Tsounis, M. Alge, J. Lee, F. Farshidian, and M. Hutter. Deepgait: Planning and control of
+quadrupedal gaits using deep reinforcement learning. IEEE Robotics and Automation Letters,
+5(2):3699–3706, 2020.
+[31] F. Jenelten, J. He, F. Farshidian, and M. Hutter. Dtc: Deep tracking control. Science Robotics,
+9(86):eadh5401, 2024.
+[32] W. Yu, D. Jain, A. Escontrela, A. Iscen, P. Xu, E. Coumans, S. Ha, J. Tan, and T. Zhang.
+Visual-locomotion: Learning to walk on complex terrains with vision. In Conference on Robot
+Learning (CoRL), 2021.
+[33] S. Gangapurwala, M. Geisert, R. Orsolino, M. Fallon, and I. Havoutis. Rloc: Terrain-aware
+legged locomotion using reinforcement learning and optimal control. IEEE Transactions on
+Robotics, 38(5):2908–2927, 2022.
+[34] Z. Zhuang, Z. Fu, J. Wang, C. Atkeson, S. Schwertfeger, C. Finn, and H. Zhao. Robot parkour
+learning. In Conference on Robot Learning (CoRL), 2023.
+[35] R. S. Sutton. Temporal credit assignment in reinforcement learning. University of Massachusetts Amherst, 1984.
+[36] D. Zhu, C. Zhu, Z. Zhang, S. Xin, and Y. Liu. Learning safe locomotion for quadrupedal robots
+by derived-action optimization. In 2024 IEEE/RSJ International Conference on Intelligent
+Robots and Systems (IROS), pages 6870–6876. IEEE, 2024.
+[37] C. Zhang, N. Rudin, D. Hoeller, and M. Hutter. Learning agile locomotion on risky terrains.
+In 2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), pages
+11864–11871. IEEE, 2024.
+[38] F. Abdolhosseini, H. Y. Ling, Z. Xie, X. B. Peng, and M. Van de Panne. On learning symmetric
+locomotion. In Proceedings of the 12th ACM SIGGRAPH Conference on Motion, Interaction
+and Games, pages 1–10, 2019.
+[39] J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov. Proximal policy optimization
+algorithms. arXiv preprint arXiv:1707.06347, 2017.
+[40] I. M. A. Nahrendra, B. Yu, and H. Myung. Dreamwaq: Learning robust quadrupedal locomotion with implicit terrain imagination via deep reinforcement learning. In 2023 IEEE
+International Conference on Robotics and Automation (ICRA), pages 5078–5084. IEEE, 2023.
+[41] R. Huang, S. Zhu, Y. Du, and H. Zhao. Moe-loco: Mixture of experts for multitask locomotion.
+In 2025 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), pages
+14218–14225. IEEE, 2025.
+[42] R. A. Jacobs, M. I. Jordan, S. J. Nowlan, and G. E. Hinton. Adaptive mixtures of local experts.
+Neural computation, 3(1):79–87, 1991.
+[43] S. Luo, S. Li, R. Yu, Z. Wang, J. Wu, and Q. Zhu. Pie: Parkour with implicit-explicit learning
+framework for legged robots. IEEE Robotics and Automation Letters, 9(11):9986–9993, 2024.
+[44] P. Li, H. Li, Y. Ma, L. Chang, X. Yang, R. Yu, Y. Zhang, Y. Cao, Q. Zhu, and G. Sartoretti.
+Kivi: Kinesthetic-visuospatial integration for dynamic and safe egocentric legged locomotion.
+arXiv preprint arXiv:2509.23650, 2025.
+
+[45] R. Yu, Q. Wang, H. Li, Z. Jun, Z. Wang, J. Wu, and Q. Zhu. Start: Traversing sparse footholds
+with terrain reconstruction. IEEE Robotics and Automation Letters, 11(2):2194–2201, 2025.
+[46] F. Zargarbashi, J. Cheng, D. Kang, R. Sumner, and S. Coros. Robotkeyframing: Learning
+locomotion with high-level objectives via mixture of dense and sparse rewards. In Conference
+on Robot Learning (CoRL), 2024.
+[47] T. Huang, J. Ren, H. Wang, Z. Wang, Q. Ben, M. Wen, X. Chen, J. Li, and J. Pang. Learning humanoid standing-up control across diverse postures. In Robotics: Science and Systems
+(RSS), 2025.
+[48] G. Cesa, L. Lang, and M. Weiler. A program to build e(n)-equivariant steerable cnns. In
+International Conference on Learning Representations (ICLR), 2022.
+[49] V. Makoviychuk, L. Wawrzyniak, Y. Guo, M. Lu, K. Storey, M. Macklin, D. Hoeller, N. Rudin,
+A. Allshire, A. Handa, et al. Isaac gym: High performance gpu-based physics simulation for
+robot learning. arXiv preprint arXiv:2108.10470, 2021.
+[50] M. Macklin. Warp: A high-performance python framework for gpu simulation and graphics.
+In NVIDIA GPU Technology Conference (GTC), volume 3, 2022.
+[51] Z. Fu, A. Kumar, J. Malik, and D. Pathak. Minimizing energy consumption leads to the emergence of gaits in legged robots. In Conference on Robot Learning (CoRL), 2021.
+[52] B. R. Whittington and D. G. Thelen. A simple mass-spring model with roller feet can induce
+the ground reactions observed in human walking. Journal of biomechanical engineering, 131
+(1):011013, 2009.
+[53] N. Rudin, D. Hoeller, P. Reist, and M. Hutter. Learning to walk in minutes using massively
+parallel deep reinforcement learning. In Conference on Robot Learning (CoRL), 2021.
+[54] N. Mahmood, N. Ghorbani, N. F. Troje, G. Pons-Moll, and M. J. Black. Amass: Archive of
+motion capture as surface shapes. In Proceedings of the IEEE/CVF international conference
+on computer vision, pages 5442–5451, 2019.
+[55] W. Xie, J. Han, J. Zheng, H. Li, X. Liu, J. Shi, W. Zhang, C. Bai, and X. Li. Kungfubot:
+Physics-based humanoid whole-body control for learning highly-dynamic skills. In D. Belgrave, C. Zhang, H. Lin, R. Pascanu, P. Koniusz, M. Ghassemi, and N. Chen, editors, Advances in Neural Information Processing Systems, volume 38, pages 62406–62433. Curran
+Associates, Inc., 2025. URL https://proceedings.neurips.cc/paper_files/paper/
+2025/file/5a0e51901cff2b42d379ec7869603e91-Paper-Conference.pdf.
+
+A Policy Training Details
+A.1 Terrain Curriculum
+As shown in Fig. 10, we generate five types of terrain for policy learning. Each terrain type contains
+20 difficulty levels, with the difficulty progressively increased according to the curriculum strategy
+in [53]. Each terrain instance is constructed over a rectangular region measuring 8 m × 4 m.
+Figure 10: Overview of terrain types used for training.
+Terrain Type Parameter Range
+Slope Incline [0, 20]◦
+Stairs Step length [0.25, 0.4] m
+Step height [0.05, 0.2] m
+Discrete Obstacle height [0.05, 0.2] m
+Gap Width [0.1, 0.8] m
+Depth [0.3, 0.6] m
+Platform Height [0.05, 0.4] m
+Table 3: Parameter ranges in the terrain curriculum.
+A.2 Commands
+At timestep t, the locomotion command is defined as ut = [vcmd
+x , vcmd
+y , ωcmd
+z ]⊤. During training,
+the robot is commanded to traverse the terrain along a straight path aligned with the x-axis of the
+world frame while tracking a target heading. The yaw angular velocity command ωcmd
+z is computed
+from the heading error, while the translational commands vcmd
+x and vcmd
+y are obtained by projecting
+the prescribed forward velocity from the world frame into the base frame. The terrain-specific ranges
+of the forward velocity and target heading are summarized in Table 4.
+Terrain Type Forward Velocity (m/s) Heading (°)
+Slope U(−1, 1) U(−80, 80)
+Stairs, discrete U(0, 1.2) U(−30, 30)
+Gap, platform U(0, 1.2) U(−15, 15)
+Table 4: Ranges of the forward velocity and target heading.
+To encourage omnidirectional locomotion, we further uniformly sample ut in the base frame from
+a predefined command space after the robot has cleared the highest terrain difficulty and exited the
+terrain region. This stage exposes the policy to diverse combinations of forward, lateral, and turning
+motions beyond structured terrain-traversal commands. The corresponding command ranges are
+listed in Table 5.
+Command Term Range
+Forward velocity U(−1, 1) m/s
+Lateral velocity U(−0.4, 0.4) m/s
+Yaw angular velocity U(−1.2, 1.2) rad/s
+Table 5: Ranges of the locomotion commands.
+A.3 Rewards
+Table 6 summarizes the reward terms used for policy learning, grouped by reward category. For each
+term, the table provides its mathematical expression and coefficient. It also reports the advantage
+weight associated with each reward group in the multi-critic formulation. Table 7 defines the main
+symbols used in these reward expressions.
+
+Term Expression Weight
+(a) Locomotion Reward rl wl = 1.0
+Linear Velocity Tracking exp  −∥vxy − vcmd
+xy ∥2
+2/σv
+ 1.0
+Angular Velocity Tracking exp  −(ωyaw − ωcmd
+yaw )2/σω
+ 0.8
+Orientation exp  −∥gxy ∥2/σg
+ 0.5
+Angular Velocity (xy) exp  −∥ωxy ∥2
+2/σω
+ 0.25
+Base Height exp  −(hb − htar
+b )2/σh
+ 0.4
+Action Rate 1
+N ∥at − at−1∥2
+2 −0.12
+Smoothness 1
+N ∥at − 2at−1 + at−2∥2
+2 −0.06
+DoF Velocity 1
+N ∥ ˙θ/ ˙θmax∥2
+2 −0.96
+DoF Torque 1
+N ∥τ /τ max∥2
+2 −0.6
+DoF Deviation 1
+N ∥θ − θdef ∥1 −1.8
+DoF Position Limits 1
+N ∥1(θ /∈ [θmin, θmax])∥1 −1.5
+DoF Velocity Limits 1
+N ∥1(| ˙θ| > ˙θmax)∥1 −6.0
+DoF Torque Limits 1
+N ∥1(|τ | > τ max)∥1 −6.0
+Stand Still 1
+N ∥θ − θdef ∥1 · 1(∥ut∥2 ≤ ϵ) −0.12
+Single Support 1[∥ut∥2 ≤ ϵ ∨ ∃ t′ ∈ [t − 0.2 s, t] s.t. ncon
+t′ = 1] 0.2
+Impact Velocity P2
+i=1 vf
+z,i
+2 · ci −1.3
+Contact Slippage P2
+i=1∥vf
+xy,i∥2
+2 · ci −0.2
+Feet Air Time P2
+i=1 max(tair,i − ttar
+air , 0) · cfirst
+i −2.0
+Feet Stumble P2
+i=1 1(∥Ff
+xy,i∥2 > 3|F f
+z,i|) −2.0
+Feet Lateral Distance exp  min(dy − dmin
+y , 0)/σd
+ 0.08
+(b) Foothold Reward rf wf = 0.25
+Imagined Foothold Guidance1 exp  −(P2
+i=1 ˜ρi,t)2/σf
+ 1.0
+(c) Style Reward rs ws = 0.2
+AMP max[0, 1 − 0.25(Di(ψt) − 1)2] 1.0
+1 On slope terrains, we set ˜ρi,t = 0 for both feet, so that rf
+t = 1, avoiding unintended suppression on inclined contacts.
+Table 6: Reward terms and weights.
+Symbol Description
+σv , σω , σg , σh, σd, σf Gaussian variance scales, set to 0.25, 0.25, 0.01, 0.01, 0.03, and 0.0625.
+θmin, θmax Lower and upper joint position limits.
+θdef Default joint positions.
+˙θmax Maximum allowable joint velocities.
+τ Computed joint torques.
+τ max Maximum allowable joint torques.
+ϵ Threshold for identifying zero-command, set to 0.15.
+hb, htar
+b Base height and target base height relative to the ground. htar
+b = 0.68.
+tair,i, ttar
+air Air time of foot i and target air time. ttar
+air = 0.4.
+cfirst
+i Binary indicator of whether foot i makes its first contact with the ground.
+ncon
+t′ Number of feet in contact with the ground at time t′.
+Ff
+i Contact force on foot i.
+vf
+i Velocity of foot i.
+dy Lateral distance between the two feet.
+dmin
+y Minimum allowable lateral distance between two feet, set to 0.22.
+Table 7: Symbols in the reward definitions.
+
+A.4 Network Architectures
+Table 8 summarizes the network architectures used in our framework.
+Module Submodule Component Structure
+Asymmetric
+Actor-Critic
+MoE Actor
+Number of experts 5
+Expert MLP hidden size [1024, 512, 128]
+Gate MLP hidden size 128
+Activation ELU
+Multi-Critic
+Number of critics 3
+MLP size [512, 256, 128]
+Activation ELU
+Encoder
+Proprioception Encoder
+MLP hidden size [512, 256, 128]
+Activation ELU
+MLP embedding dim 128
+Depth Encoder
+CNN Channels [32, 64, 128]
+CNN kernel sizes [8, 4, 3]
+CNN strides [4, 2, 2]
+Activation ELU
+CNN embedding dim 128
+Temporal Encoder GRU hidden dim 256
+GRU layers 1
+Fusion Encoder
+MLP hidden size [512, 256, 128]
+Activation ELU
+MLP embedding dim 48
+Latent Linear Heads Output dims ˆzf
+t : 16, ˆzb
+t : 16, ˆzp
+t : 16
+Estimator
+MLP hidden size [512, 256, 128]
+Activation ELU
+Output dims ˆvt : 3
+Foothold Imagination Model MLP hidden size [256, 128]
+Activation ELU
+Multi-Discriminator
+Number of discriminators 5
+MLP hidden size [512, 256, 128]
+Activation ReLU
+Table 8: Network architectures.
+A.5 Training Hyperparameters
+Table 9 summarizes the main hyperparameters used to train the components of our framework. We
+use four separate Adam optimizers for PPO, the encoder and estimator, the foothold imagination
+model, and the multi-discriminator, all initialized with a learning rate of 5 × 10−4.
+Component Parameter Value
+PPO
+Value loss coef 1.0
+Entropy coef 0.005
+Desired KL 0.01
+Minimum policy std 0.2
+GAE λ 0.95
+Reward discount γ 0.99
+Number of environments 4096
+Num steps per iteration 24
+Num learning epochs 5
+Num mini-batches 4
+Encoder
+Base height map MSE coef 2.0
+Foot height maps MSE coef 1.0
+Next proprioception MSE coef 5.0
+VAE KL divergence coef 1.0
+Estimator Velocity MSE coef 2.0
+Multi-Discriminator Weight decay 1 × 10−4
+Gradient penalty coef wgp 20.0
+Table 9: Training hyperparameters.
+
+A.6 Domain Randomization
+Table 10 summarizes the domain randomization settings used in our framework, including those
+applied to the system dynamics and depth sensing.
+Category Parameter Range / Value
+Dynamics
+Base added mass U(−2.0, 12.5) kg
+Base CoM offset U(−0.1, 0.1) m
+Link mass U(0.9, 1.1) × default
+Link CoM offset U(−0.01, 0.01) m
+Motor strength U(0.8, 1.2) × default
+PD gains U(0.9, 1.1) × default
+Ground friction U(0.2, 1.25)
+Action delay U(0, 2) control steps
+Push interval 12 s
+Push velocity U(−0.4, 0.4) m/s
+Depth Sensing
+Camera position offset U(−0.01, 0.01) m
+Camera orientation offset U(−1, 1)◦
+Horizontal FoV offset U(−1, 1)◦
+Vertical FoV offset U(−1, 1)◦
+Table 10: Domain randomization settings.
+A.7 Termination Criteria
+An episode is terminated when any of the following conditions is satisfied:
+• The episode reaches its maximum duration.
+• The robot moves outside the terrain boundary.
+• The contact force on any termination-contact link exceeds a predefined threshold.
+• The robot exhibits severe orientation instability.
+• On gap terrain, any foot drops below a predefined threshold beneath the ground plane.
+A.8 Motion Prior Dataset
+For each terrain type, the corresponding motion priors are sourced from two datasets: customized
+motion recordings collected using a motion capture system and a selected subset of the open-source
+AMASS dataset [54]. All motion sequences are retargeted to our humanoid following Xie et al.
+[55]. Table 11 summarizes the statistics of the motion datasets used for training.
+Terrain Type Flat-ground motions Terrain traversals Total Time (s)
+Forward Backward Turn Slope Stairs Step Gap Platform
+Slope ✓ ✓ ✓ ✓ 261.3
+Stairs ✓ ✓ ✓ 295.8
+Discrete ✓ ✓ ✓ 136.0
+Gap ✓ ✓ ✓ 174.5
+Platform ✓ ✓ ✓ ✓ 181.6
+Table 11: Motion dataset statistics.
+
+B Equivariant Network Details
+B.1 Mirror Transformations and Symmetry-Structured Encoder Inputs
+This section formalizes the mirror transformations and symmetry operators used in our method. We
+first define the mirror transformations used for data augmentation in Sec. 3.3. We then describe the
+structure of the encoder inputs and introduce the associated operators for constructing symmetrystructured representations, which are also used in the proofs in Appendix B.2.
+We begin with the mirror transformation Mc for the latent representation ˆzt, defined as an exchange
+between the left and right channel groups. More generally, Mc is the primitive mirror operator for
+symmetry-structured vectors. For a vector whose channel dimension is partitioned into two paired
+groups, Mc swaps the two groups:
+X = [X(L), X(R)]⊤ Mc(X) = [X(R), X(L)]⊤. (5)
+We next define the mirror transformation Mp for proprioception. To specify its action on joint-space
+variables, we introduce the following block notation. For any joint-space quantity, including joint
+positions, joint velocities, and actions, we write x = xleg
+R , xleg
+L , xwaist, xarm
+R , xarm
+L
+⊤ ∈ R21. Each
+leg block is ordered as (hip pitch, hip roll, hip yaw, knee, ankle pitch, ankle roll), and each arm block
+is ordered as (shoulder pitch, shoulder roll, shoulder yaw, elbow).
+Under reflection about the sagittal plane, the left and right kinematic chains are exchanged, and the
+sign of each coordinate depends on the corresponding physical axis convention. We therefore define
+the sign vectors for the joint blocks as sleg = [1, −1, −1, 1, 1, −1]⊤ and sarm = [1, −1, −1, 1]⊤.
+The resulting joint-block reflection is defined as
+F(x) = xleg
+L ⊙ sleg, xleg
+R ⊙ sleg, −xwaist, xarm
+L ⊙ sarm, xarm
+R ⊙ sarm
+⊤, (6)
+where ⊙ denotes element-wise multiplication. For the remaining proprioceptive quantities with
+explicit physical semantics, namely base-frame polar vectors, base angular velocities, and velocity
+commands, we use the sign vectors sy = [1, −1, 1]⊤, sω = [−1, 1, −1]⊤, and su = [1, −1, −1]⊤.
+Table 12 summarizes the mirror transformations used for data augmentation in Sec. 3.3, including
+those for proprioception, actor observations, privileged states, and actions.
+Transformation Component Variable Mirror rule Dim.
+Mp
+Proprioception op
+t
+Base angular velocity ωt ωt ⊙ sω 3
+Projected gravity gt gt ⊙ sy 3
+Velocity command ut ut ⊙ su 3
+Joint positions θt F(θt) 21
+Joint velocities ˙θt F( ˙θt) 21
+Previous action at−1 F(at−1) 21
+Mo
+Actor observation oa
+t
+Proprioception op
+t Mpop
+t 72
+Base velocity estimate ˆvt Mv ˆvt = ˆvt ⊙ sy 3
+Encoder latent ˆzt = [ˆzf
+t , ˆzb
+t , ˆzp
+t ]⊤ [Mc ˆzf
+t , Mc ˆzb
+t , Mc ˆzp
+t ]⊤ 48
+Ms
+Privileged state st
+Proprioception op
+t Mpop
+t 72
+Base linear velocity vt Mv vt = vt ⊙ sy 3
+Foot linear velocities [vf
+t,R, vf
+t,L]⊤ [vf
+t,L ⊙ sy , vf
+t,R ⊙ sy ]⊤ 6
+Foot contact [ct,R, ct,L]⊤ [ct,L, ct,R]⊤ 2
+Hand positions [ph
+t,R, ph
+t,L]⊤ [ph
+t,L ⊙ sy , ph
+t,R ⊙ sy ]⊤ 6
+Foot positions [pf
+t,R, pf
+t,L]⊤ [pf
+t,L ⊙ sy , pf
+t,R ⊙ sy ]⊤ 6
+Base height map Hb
+t M2DHb
+t 18×10
+Foot height maps (Hf
+t,R, Hf
+t,L) (M2DHf
+t,L, M2DHf
+t,R) 2×10×5
+Ma
+Action at
+Action at F(at) 21
+Table 12: Component-wise mirror rules used in the data augmentation procedure for proprioceptions, latent
+representations, actor observations, privileged states, and actions.
+
+Next, we analyze the structure of the encoder inputs and define the corresponding mirror operators
+used in the proofs in Appendix B.2. Because mirror equivariance is implemented through modules with explicitly paired left-right channels, their inputs must share the same symmetry-structured
+form. In our setting, this form is obtained by organizing the features into paired left and right channels. We describe this construction below for temporal proprioceptive and image inputs.
+We first consider the temporal proprioception op
+t−h+1:t. This representation does not explicitly
+separate the left and right sides. We therefore introduce a fixed reorganization operator T that maps
+the length-h proprioceptive history into a symmetry-structured left-right representation:
+¯op
+t = T  op
+t−h+1:t
+ = [¯op
+t,L, ¯op
+t,R]⊤, ¯op
+t,L, ¯op
+t,R ∈ R42×h. (7)
+Each branch is constructed by concatenating the corresponding per-frame slices over the past h time
+steps. The definitions of the per-frame slices ¯op
+t−k,L and ¯op
+t−k,R, for k ∈ {0, . . . , h−1}, are listed in
+Table 13. Under this reorganization, the mirror transformation reduces to simple branch exchange:
+Mc
+ ¯op
+t
+ = [¯op
+t,R, ¯op
+t,L]⊤. (8)
+Component Left slice ¯op
+t−k,L Right slice ¯op
+t−k,R Dim.
+Base angular velocity ωt−k ωt−k ⊙ sω 3
+Gravity vector gt−k gt−k ⊙ sy 3
+Velocity command ut−k ut−k ⊙ su 3
+Joint angles [θleg
+t−k,L, θarm
+t−k,L, θwaist
+t−k ]⊤ [θleg
+t−k,R ⊙ sleg , θarm
+t−k,R ⊙ sarm, −θwaist
+t−k ]⊤ 11
+Joint angular velocities [ ˙θleg
+t−k,L, ˙θarm
+t−k,L, ˙θwaist
+t−k ]⊤ [ ˙θleg
+t−k,R ⊙ sleg , ˙θarm
+t−k,R ⊙ sarm, − ˙θwaist
+t−k ]⊤ 11
+Previous action [aleg
+t−k−1,L, aarm
+t−k−1,L, awaist
+t−k−1]⊤ [aleg
+t−k−1,R ⊙ sleg , aarm
+t−k−1,R ⊙ sarm, −awaist
+t−k−1]⊤ 11
+Table 13: Per-frame left and right slices used by the reorganization operator T .
+We then consider the image input It. Images naturally exhibit a left-right spatial structure. We
+therefore use the horizontal reflection operator M2D for two-dimensional vectors. For Y ∈ RH×W ,
+including an image or any image-derived representation, M2D acts along the width dimension and
+performs a horizontal flip:
+M2D(Y)
+i,j = Yi, W +1−j , i = 1, . . . , H, j = 1, . . . , W. (9)
+Although an image already has a left-right spatial structure, it does not directly provide paired leftright channels along the channel dimension. To address this issue, we introduce a lift convolution
+layer in the equivariant CNN (Appendix B.2), which lifts the input image to a symmetry-structured
+feature representation with explicitly paired left and right channels.
+B.2 Equivariance Proofs for Network Components
+To construct an encoder that satisfies the desired equivariance property, we design each module
+as an equivariant network. These modules include equivariant MLPs, equivariant GRUs, and an
+equivariant CNN, which can in turn be decomposed into compositions of equivariant linear and convolutional layers. In this section, we first present the construction and properties of these equivariant
+network components and provide the corresponding proofs. We then use these results to establish
+the equivariance of each latent head in the encoder of Sec. 3.3.
+Equivariant Linear Layer An equivariant linear layer has the same affine form as a standard
+linear layer, but its weight matrix and bias are constrained to follow a symmetry-preserving block
+structure. We define f : R2Cin → R2Cout as
+f (x) = W x + b, x =
+x(1)
+x(2)
+
+, W =
+A B
+B A
+
+, b =
+a
+a
+
+. (10)
+Here, x ∈ R2Cin is the symmetry-structured input feature vector, A, B ∈ RCout×Cin are learnable
+weight blocks, and a ∈ RCout is the shared bias.
+Proposition B.1. The linear layer f is Mc-equivariant:
+f (Mcx) = Mcf (x). (11)
+
+Proof. Direct substitution yields
+f (Mcx) =
+Ax(2) + Bx(1) + a
+Bx(2) + Ax(1) + a
+
+= Mc
+Ax(1) + Bx(2) + a
+Bx(1) + Ax(2) + a
+
+= Mcf (x).
+Equivariant MLP The equivariant MLP follows the standard MLP form, except that each linear
+layer is replaced with an equivariant linear layer fℓ:
+FMLP(x) = fL
+
+σ fL−1(· · · σ(f1(x)) · · · )
+, (12)
+where σ denotes the activation function.
+Proposition B.2. The equivariant MLP FMLP is Mc-equivariant:
+FMLP(Mcx) = McFMLP(x). (13)
+Proof. Let
+Gℓ =
+σ ◦ fℓ, ℓ = 1, . . . , L − 1,
+fL, ℓ = L.
+By Proposition B.1, each equivariant linear layer fℓ commutes with Mc. Since σ is applied elementwise, it also commutes with Mc. Hence every Gℓ is Mc-equivariant. Because a composition of
+equivariant maps is equivariant,
+FMLP = GL ◦ GL−1 ◦ · · · ◦ G1
+also satisfies
+FMLP(Mcx) = McFMLP(x).
+Equivariant GRU The equivariant GRU follows the standard update rule, with ht =
+FGRU(xt, ht−1), where all affine transformations use the same block-structured parameterization
+as the equivariant linear layer:
+
+
+
+rt = σ (Wirxt + bir + Whrht−1 + bhr) ,
+zt = σ (Wizxt + biz + Whzht−1 + bhz) ,
+nt = tanh (Winxt + bin + rt ⊙ (Whnht−1 + bhn)) ,
+ht = (1 − zt) ⊙ nt + zt ⊙ ht−1.
+(14)
+Here, xt ∈ R2Cin denotes the input feature at time t; ht−1 and ht are the previous and updated
+hidden states in R2Ch , and rt, zt, and nt denote the reset gate, update gate, and candidate hidden
+state, respectively.
+Proposition B.3. The one-step GRU update is equivariant under channel exchange:
+FGRU
+ Mcxt, Mcht−1
+ = McFGRU(xt, ht−1). (15)
+Proof. By Proposition B.1, all affine maps in the GRU update commute with Mc. Since σ, tanh,
+subtraction from 1, and the Hadamard product are all pointwise operations, they also commute with
+Mc. Therefore
+r′
+t = Mcrt, z′
+t = Mczt.
+For the candidate hidden state,
+n′
+t = tanh
+
+WinMcxt + bin + r′
+t ⊙  WhnMcht−1 + bhn
+
+= tanh
+
+Mc
+ Winxt + bin + rt ⊙ (Whnht−1 + bhn)
+= Mcnt.
+Hence
+FGRU(Mcxt, Mcht−1) = (1 − z′
+t) ⊙ n′
+t + z′
+t ⊙ Mcht−1
+= Mc
+ (1 − zt) ⊙ nt + zt ⊙ ht−1
+ = McFGRU(xt, ht−1).
+
+Equivariant Convolution Layer We define the equivariant convolutional layers using crosscorrelation and symmetry-constrained kernels. For an input feature map x ∈ RCin×H×W , let
+¯x ∈ RCin× ¯H× ¯W denote its padded version, where ¯H = H + 2pH and ¯W = W + 2pW . Given a
+convolution kernel k ∈ RCout×Cin×KH ×KW , we define cross-correlation with stride s as
+(x ⋆ k)o,h,w =
+CinX
+i=1
+KHX
+u=1
+KWX
+v=1
+ko,i,u,v ¯xi,(h−1)s+u,(w−1)s+v . (16)
+Here, h = 1, . . . , Ho and w = 1, . . . , Wo, where Ho = ⌊( ¯H−KH )/s⌋+1 and Wo = ⌊( ¯W −KW )/s⌋+1.
+When s > 1, we assume ¯W −KW is divisible by s so that horizontal sampling grid remains aligned
+under flipping. To describe mirror equivariance in the spatial domain, we define the horizontal flip
+operator on padded feature maps and kernels as
+[M2D ¯x]i,h,w = ¯xi,h, ¯W +1−w, [M2Dk]o,i,u,v = ko,i,u,KW +1−v . (17)
+An ordinary image does not explicitly contain paired symmetry channels. We therefore use a lift
+convolution to map it to a symmetry-structured representation:
+fl(x) = x ⋆ Kl + bl, Kl =
+ kl
+M2Dkl
+
+, bl =
+al
+al
+
+. (18)
+Here, kl ∈ RCout×Cin×KH ×KW is a learnable kernel, and al ∈ RCout is a shared bias. After lifting,
+the subsequent layers preserve the symmetry-structured representation through constrained kernels.
+Each non-lift convolution is defined as
+fnl(x) = x ⋆ Knl + bnl, x =
+x(1)
+x(2)
+
+, Knl =
+ ka kb
+M2Dkb M2Dka
+
+, bnl =
+anl
+anl
+
+. (19)
+Here, x(1), x(2) ∈ RCin×H×W are the two symmetry branches, ka, kb ∈ RCout×Cin×KH ×KW are
+learnable kernels, and anl ∈ RCout is a shared bias.
+Lemma B.4. Cross-correlation satisfies
+(M2Dx) ⋆ k = M2D
+ x ⋆ (M2Dk). (20)
+Proof. For the left-hand side,
+[(M2Dx) ⋆ k]o,h,w = X
+i,u,v
+ko,i,u,v ¯xi,(h−1)s+u, ¯W +1−(w−1)s−v .
+For the right-hand side, substituting v′ = KW + 1 − v gives
+[M2D(x ⋆ (M2Dk))]o,h,w = X
+i,u,v′
+ko,i,u,v′ ¯xi,(h−1)s+u,(Wo−w)s+KW +1−v′ .
+Using Wo = ¯W −KW
+s + 1 and the alignment assumption, the last index equals
+¯W + 1 − (w − 1)s − v′,
+so the two expressions coincide.
+Proposition B.5. The lift convolution satisfies
+fl(M2Dx) = McM2D(fl(x)). (21)
+Proof. By Lemma B.4,
+(M2Dx) ⋆ kl = M2D
+ x ⋆ (M2Dkl), (M2Dx) ⋆ (M2Dkl) = M2D(x ⋆ kl).
+Hence
+fl(M2Dx) =
+M2D
+ x ⋆ (M2Dkl) + al
+
+M2D
+ x ⋆ kl + al
+
+
+= McM2Dfl(x).
+
+Proposition B.6. The non-lift convolution satisfies
+fnl
+ McM2Dx = McM2Dfnl(x). (22)
+Proof. Let
+y1 = x(1) ⋆ ka + x(2) ⋆ kb + anl, y2 = x(1) ⋆ (M2Dkb) + x(2) ⋆ (M2Dka) + anl.
+Then
+fnl(x) =
+y1
+y2
+
+.
+Using Lemma B.4,
+fnl(McM2Dx) =
+M2Dy2
+M2Dy1
+
+= McM2Dfnl(x).
+Equivariant CNN The equivariant CNN is constructed by composing the layer-wise equivariant convolutions defined above. It consists of one lift convolution fl followed by N − 1 non-lift
+convolutions f i
+nl:
+FCNN(x) = f N −1
+nl
+
+σ f N −2
+nl (· · · σ(f 1
+nl(σ(fl(x)))) · · · )
+. (23)
+Let FCNN(x) ∈ R2CN ×HN ×WN denote the output feature map of the equivariant CNN, where HN
+and WN are its spatial height and width.
+Proposition B.7. The equivariant CNN satisfies
+FCNN(M2Dx) = McM2DFCNN(x). (24)
+Proof. Let
+T := McM2D.
+By Proposition B.5, the lift convolution is T -equivariant. By Proposition B.6, each non-lift convolution is also T -equivariant. Since σ is applied element-wise, it commutes with both channel exchange
+and horizontal flipping, and hence with T . Therefore every layer in the composition defining FCNN
+is T -equivariant. By closure under composition,
+FCNN(M2Dx) = T FCNN(x) = McM2DFCNN(x).
+Corollary B.8. If the output feature map has spatial resolution 1 × 1, then
+FCNN(M2Dx) = McFCNN(x). (25)
+Theorem B.9. Let E(k)
+ϕ , k ∈ {f, b, p} denote the mapping from the symmetry-structured proprioception ¯op
+t and the image It to the k-th latent head ˆz k
+t in the encoder used in Sec. 3.3. Then
+each latent head is equivariant under the joint action of channel exchange on proprioception and
+horizontal reflection on images:
+E(k)
+ϕ (Mc ¯op
+t , M2DIt) = McE(k)
+ϕ (¯op
+t , It), (26)
+where Mc denotes the mirror operator acting on the k-th latent head.
+Proof. The encoder in Sec. 3.3 consists of an equivariant proprioceptive MLP, an equivariant visual
+CNN, a GRU applied to their concatenated features, a fusion MLP, and the k-th latent head.
+First, the proprioceptive branch is implemented by equivariant MLPs. By Proposition B.2, each such
+MLP is Mc-equivariant. Hence the proprioceptive feature transforms equivariantly under channel
+exchange.
+
+Second, the visual branch is implemented by an equivariant CNN. By Proposition B.7, the CNN
+satisfies
+FCNN(M2Dx) = McM2DFCNN(x).
+For the architecture used in this work, the output spatial resolution is 1×1. Hence, by Corollary B.8,
+the visual feature produced by the CNN satisfies
+FCNN(M2DIt) = McFCNN(It).
+Next, let ⊕ denote feature concatenation along the symmetry-structured channel dimension. Since
+both proprioceptive and visual features transform under the same channel-exchange operator, concatenation preserves equivariance:
+(Mcu) ⊕ (Mcv) = Mc(u ⊕ v).
+The concatenated feature is then processed by the GRU. By Proposition B.3, the GRU is Mcequivariant. Its output is further mapped by the fusion MLP, which is also Mc-equivariant by
+Proposition B.2.
+Finally, the fused feature is mapped to the k-th latent head by an equivariant head mapping. By
+Proposition B.2, this mapping is equivariant with respect to Mc on both its input and output. Combining the equivariance of the proprioceptive MLP, the visual CNN, the feature concatenation, the
+GRU, the fusion MLP, and the final head yields
+E(k)
+ϕ (Mc ¯op
+t , M2DIt) = McE(k)
+ϕ (¯op
+t , It).
+This completes the proof.
+C Efficient Depth Rendering with Self-Occlusion
+To synthesize depth observations consistent with deployment-time sensing, we ray-cast against both
+the static terrain mesh and the robot’s dynamic link meshes. A naive implementation would update
+dynamic mesh poses and repeatedly refit the corresponding ray-query acceleration structures, such
+as bounding volume hierarchies (BVHs), at every simulation step, which quickly becomes a bottleneck in massively parallel training. To avoid this overhead, we keep each mesh in its local frame and
+instead transform each camera ray from the world frame into the queried mesh frame before raymesh intersection. Because these transformations are rigid, hit distances remain directly comparable
+across meshes. This yields an efficient depth renderer with self-occlusion, implemented in NVIDIA
+Warp [50], for large-scale GPU-parallel simulation. The procedure is summarized in Algorithm 1.
+Algorithm 1: Efficient Depth Rendering with Self-Occlusion
+Require: terrain mesh Mter with pose (pter, Rter); per-link meshes {Mℓ
+j }N ℓ
+j=1 with per-env link poses {(pℓ
+j,e, Rℓ
+j,e)}; per-env
+camera poses {(pcam
+e , Rcam
+e )}N env
+e=1 ; half-FoV tangents (tanx,e, tany,e); depth bounds (dmin, dmax).
+Ensure: clipped camera-depth maps D ∈ RN env ×H×W .
+▷ Parallel mesh-based occluder rendering with one thread per pixel
+1: for each pixel (e, h, w) ∈ [N env ] × [H] × [W ] in parallel do
+2: Image-plane ray coordinates: tx ←  2(w − 1
+2 )/W − 1 tanx,e, ty ←  2(h − 1
+2 )/H − 1 tany,e
+3: World frame ray origin: o ← pcam
+e
+4: World frame ray direction: d ← Normalize Rot(Rcam
+e , [tx, ty , −1]⊤)
+5: Terrain frame ray: (oter, dter) ← Transform−1 (pter, Rter), (o, d)
+6: Terrain hit distance: tter ← RayQuery(Mter, oter, dter)
+7: Initialize nearest self-occlusion distance: tocc ← +∞
+8: for j = 1 to N ℓ do
+9: Link frame ray: (oℓ
+j , dℓ
+j ) ← Transform−1 (pℓ
+j,e, Rℓ
+j,e), (o, d)
+10: Link hit distance: tℓ
+j ← RayQuery(Mℓ
+j , oℓ
+j , dℓ
+j )
+11: tocc ← min(tocc, tℓ
+j )
+12: if tocc ≤ dmin then break
+13: end for
+14: Convert ray distance to camera z-depth: c ← (1 + t2
+x + t2
+y )−1/2
+15: D[e, h, w] ← clamp c · min(tter, tocc), dmin, dmax
+
+16: end for
+17: return D
+
+D Real-World Deployment Details
+Joint Name Kp Kd Action Scale
+Hip pitch 120 4 0.25
+Hip yaw 100 2 0.25
+Hip roll 100 2 0.25
+Knee 120 4 0.25
+Ankle pitch 40 2.0 0.25
+Ankle roll 20 1.0 0.25
+Waist yaw 100 3 0.2
+Shoulder pitch 30 1 0.2
+Shoulder roll 30 1 0.2
+Shoulder yaw 30 1 0.2
+Elbow 30 1 0.2
+Table 14: Joint-wise deployment gains
+and action scales.
+We deploy our policy on the AgiBot X2 humanoid robot,
+which has 29 joints, stands 1.31 m tall, and weighs approximately 39 kg. A forward-facing Intel RealSense D435i depth
+camera is mounted at the waist and pitched downward by 50◦
+relative to the horizontal plane. The camera provides horizontal and vertical fields of view of 87◦ and 58◦, respectively. Raw
+640 × 360 depth images are filtered, downsampled, and holefilled using the Intel RealSense SDK, and then cropped to a
+resolution of 36 × 36 before being fed into the policy. Depth
+observations are streamed to the controller at 60 Hz.
+For onboard execution, we establish a 1 kHz communication
+pipeline between the motion control unit (RK3588) and the
+inference unit (Jetson AGX Orin) via lightweight ROS 2 topicbased messaging. Policy inference runs with ONNX Runtime at 50 Hz and outputs target joint
+positions for all 21 policy-controlled joints. During deployment, each actuated joint is assigned an
+individual proportional gain Kp, derivative gain Kd, and action scale, as summarized in Table 14.
+E Cross-Platform Validation
+Terrain Settings Success Rate
+Stairs Up 15 / 40 cm 100.0% (20/20)
+Stairs Down 15 / 40 cm 100.0% (20/20)
+Gap 80 cm 100.0% (20/20)
+Platform 45 cm 95.0% (19/20)
+Table 15: Cross-platform real-world
+lab-level traversal performance on
+DEEP Robotics DR02. Success rates
+are computed over 20 trials per terrain.
+To evaluate the generalizability of SSR across different robotic
+platforms, we conduct a cross-platform validation on the fullsize DEEP Robotics DR02 humanoid. We retain the same
+training and deployment pipeline used for the primary platform, AgiBot X2, without introducing any platform-specific
+algorithmic changes. Compared with AgiBot X2, DR02 differs substantially in physical scale and dynamics, standing at
+roughly 1.8 m tall and weighing around 70 kg. Despite these
+embodiment differences, SSR can be instantiated effectively
+on the new platform. As reported in Table 15 and illustrated in Fig. 11, the policy achieves high success rates across representative lab-level terrains, while maintaining precise foothold placement and
+coordinated, natural whole-body motion. These results indicate that SSR is not tightly coupled to a
+specific hardware configuration and exhibits promising cross-platform applicability across distinct
+humanoid embodiments.
+Figure 11: Key frames of cross-platform laboratory deployment on the full-size DEEP Robotics DR02 humanoid. The SSR policy successfully traverses stairs, an 80 cm gap, and a 45 cm platform, demonstrating its
+cross-platform generalization.

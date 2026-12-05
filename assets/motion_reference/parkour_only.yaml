@@ -1,0 +1,13 @@
+# AMP reference mixture for Instinct-Parkour-Target-Amp-Stairs-G1-v0 (2026-11-21 user directive:
+# "amp数据为 parkour_motion_without_run_retargetted.npz").
+#
+# Only the original parkour walking clip is used: the stairs clips are deliberately NOT included, so
+# the style anchor stays the human parkour walk the checkpoint (model_20000.pt) was trained with and
+# the stair competence must come from the terrain + the foothold/landing rewards instead of from
+# style supervision.
+#
+# NOTE: no ``motion_groups`` key on purpose -- ``TerrainGroupedAmassMotionCfg`` is created with
+# ``require_motion_groups=False``, so every environment may sample this single clip regardless of the
+# terrain column it stands on (with a single file the per-column pairing is meaningless).
+selected_files:
+- parkour_motion_without_run_retargetted.npz
