@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://docs.python.org/3/)
 [![instinct_rl](https://img.shields.io/badge/training-instinct__rl-brightgreen.svg)](https://github.com/project-instinct/instinct_rl)
 
-本仓库的双向台阶 SSR 任务面向 Unitree G1，使用原版 SSR 权重初始化，训练前进、暂停和后退。课程、权重迁移和 Sim2Sim 导出见 [双向 SSR 文档](docs/STAIRS_SSR_BIDIRECTIONAL.md)。
+本仓库的双向台阶 SSR 任务面向 Unitree G1，支持从随机初始化训练前进、暂停和后退。课程、权重迁移和 Sim2Sim 导出见 [双向 SSR 文档](docs/STAIRS_SSR_BIDIRECTIONAL.md)。
 
 ## 环境配置
 
@@ -25,18 +25,24 @@ uv run --locked --python 3.11 python -c 'import torch; assert torch.cuda.is_avai
 
 ## 训练双向 SSR
 
-把 `/path/to/ssr.pt` 换成已有的原版 SSR 训练 checkpoint（`g1-stairs-ssr-v1`）。先用 16 个环境跑 2 次迭代，检查权重迁移、采样和优化是否跑通：
+先用 16 个环境跑 2 次迭代，检查 Stage 0 的前进采样、PPO 更新和后方地图重建：
 
 ```bash
 MUJOCO_GL=egl uv run --locked --python 3.11 \
   python scripts/stairs/train_bidirectional_ssr.py \
-  --checkpoint /path/to/ssr.pt \
-  --num-envs 16 \
-  --max-iterations 2 \
-  --device cuda:0
+  --mode scratch --num-envs 16 --max-iterations 2 --device cuda:0
 ```
 
-正式训练可将参数调整为 `--num-envs 1024 --max-iterations 10000`，并按显存调整环境数。日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。续训时把 `--checkpoint` 换成运行目录的 `last.pt`，此时 `--max-iterations` 表示累计目标迭代数。
+正式训练使用 4096 个环境、256 步 rollout、30 秒 episode 和 30000 次迭代上限。根据 GPU 显存调整环境数：
+
+```bash
+MUJOCO_GL=egl uv run --locked --python 3.11 \
+  python scripts/stairs/train_bidirectional_ssr.py \
+  --mode scratch --num-envs 4096 --num-steps-per-env 256 \
+  --episode-length-s 30 --max-iterations 30000 --device cuda:0
+```
+
+日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。以后可以用 `--mode resume --checkpoint /path/to/run/last.pt` 续训，`--max-iterations` 表示累计目标。已有原版训练权重时，可用 `--mode pretrained --checkpoint /path/to/ssr.pt` 初始化。
 
 ## 播放双向 SSR
 

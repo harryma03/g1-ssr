@@ -76,8 +76,15 @@ class BidirectionalPoseVelocityCommand(PoseVelocityCommand):
             value[ids] = 0
         draw = lambda: torch.rand(len(ids), device=self.device)
         self.forward_speed[ids] = 0.3 + 0.4 * draw()
-        self.backward_speed[ids] = (manager.backward_speed - 0.05 * draw()).clamp_min(0.15)
-        self.hold_seconds[ids] = draw() * manager.cfg.hold_max_s[manager.stage - 1]
+        if manager.stage == 0:
+            self.backward_speed[ids] = 0
+            self.hold_seconds[ids] = 0
+        else:
+            self.backward_speed[ids] = manager.backward_speed
+            self.hold_seconds[ids] = manager.cfg.hold_max_s[manager.stage - 1]
+            if manager.stage == 4:
+                self.backward_speed[ids] -= 0.15 * draw()
+                self.hold_seconds[ids] *= draw()
         self.forward_seconds[ids] = 3.0 + 3.0 * draw()
         self.outward[ids] = 0.65 + 0.20 * draw()
 

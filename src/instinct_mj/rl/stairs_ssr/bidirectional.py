@@ -41,6 +41,9 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         self.teacher_perception = None
         self.teacher_actor = None
         self.teacher_hidden = None
+        self.teacher_ready = None
+        self.mode = train_cfg.get("ssr_mode")
+        self._training_initialized = False
         self.best_forward = -1.0
         self.best_bidirectional = (-1, -1.0)
         self.baseline_forward = None
@@ -63,22 +66,19 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         ], lr=self.cfg.learning_rate)
 
     def _apply_freeze(self):
-        actor = self.alg.actor_critic
-        actor.requires_grad_(False)
-        actor.critics.requires_grad_(True)
-        actor.residual.requires_grad_(True)
-        rear, original = self.alg.optimizers["prediction"].param_groups
-        rear["lr"] = self.cfg.learning_rate
-        enabled = self.curriculum.stage >= 2
-        original["lr"] = self.cfg.learning_rate * self.cfg.perception_lr_scale * enabled
-        for parameter in original["params"]:
-            parameter.requires_grad_(enabled)
-            parameter.grad = None
+        # Stage 0 learns the full forward policy. Negative commands activate the
+        # residual only after promotion, and the frozen teacher is a separate copy.
+        self.alg.actor_critic.residual.requires_grad_(self.curriculum.stage >= 1)
+        _, original = self.alg.optimizers["prediction"].param_groups
+        original["lr"] = self.cfg.learning_rate * (
+            self.cfg.perception_lr_scale if self.curriculum.stage >= 2 else 1.0
+        )
 
     def _build_teacher(self):
         self.teacher_perception = deepcopy(self.alg.perception).eval().requires_grad_(False)
         self.teacher_actor = deepcopy(self.alg.actor_critic).eval().requires_grad_(False)
         self.teacher_hidden = torch.zeros_like(self.hidden)
+        self.teacher_ready = torch.zeros(len(self.hidden), dtype=torch.bool, device=self.device)
 
     def _reset_training_state(self):
         self.command.original_types = self.base.scene.terrain.terrain_types.clone()
@@ -86,15 +86,29 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         _, extras = self.env.reset()
         self._observations = extras["observations"]
         self.hidden.zero_()
-        self.teacher_hidden.zero_()
+        if self.teacher_hidden is not None:
+            self.teacher_hidden.zero_()
+            self.teacher_ready.fill_(True)
+        self.command.last_update = -1
         self.coverage.seen.zero_()
         self.targets = None
+        self._training_initialized = True
+
+    @classmethod
+    def checkpoint_mode(cls, source):
+        if source == StairsSSRRunner.checkpoint_format:
+            return "pretrained"
+        if source == cls.checkpoint_format:
+            return "resume"
+        raise ValueError(f"Unsupported SSR checkpoint format {source!r}")
 
     def load(self, path, load_optimizer=True, **kwargs):
-        state = torch.load(path, map_location=self.device, weights_only=True)
+        state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         source = state.get("format")
-        if source not in (self.checkpoint_format, StairsSSRRunner.checkpoint_format):
-            raise ValueError(f"Unsupported SSR checkpoint format {source!r}")
+        mode = self.checkpoint_mode(source)
+        if self.mode is not None and self.mode != mode:
+            raise ValueError(f"Mode {self.mode} cannot load a {mode} checkpoint")
+        self.mode = mode
         if state["joint_names"] != self.joint_names:
             raise ValueError("Checkpoint G1 joint ordering differs")
         restore = load_optimizer and self.log_dir is not None
@@ -120,31 +134,30 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             if failures:
                 raise ValueError(f"Baseline migration failed: {failures}")
             self.alg.models.load_state_dict({**current, **{k: incoming[k] for k in loaded}})
-            self._build_teacher()
             self.current_learning_iteration = 0
         else:
             self.alg.models.load_state_dict(state["model_state_dict"])
             self.current_learning_iteration = state["iter"]
             if restore:
-                if state["ssr_config"] != asdict(self.cfg):
+                if self.config_class(**state["ssr_config"]) != self.cfg:
                     raise ValueError("Resume requires the saved SSR configuration")
-                if state["curriculum_config"] != asdict(self.curriculum.cfg):
+                if BidirectionalCurriculumCfg(**state["curriculum_config"]) != self.curriculum.cfg:
                     raise ValueError("Resume requires the saved curriculum configuration")
                 self.curriculum.load_state_dict(state["bidirectional_progress"])
                 self.best_forward = state["best_forward"]
                 self.best_bidirectional = tuple(state["best_bidirectional"])
                 self.baseline_forward = state["baseline_forward"]
                 self.window_totals = state["window_totals"]
-                self._build_teacher()
-                self.teacher_perception.load_state_dict(state["teacher_perception"])
-                self.teacher_actor.load_state_dict(state["teacher_actor"])
+                if state["teacher_perception"] is not None:
+                    self._build_teacher()
+                    self.teacher_perception.load_state_dict(state["teacher_perception"])
+                    self.teacher_actor.load_state_dict(state["teacher_actor"])
                 for key, optimizer in self.alg.optimizers.items():
                     optimizer.load_state_dict(state["optimizers"][key])
                 saved = state["curriculum"]
                 terrain = self.base.scene.terrain
                 if len(saved["levels"]) == self.env.num_envs:
                     terrain.terrain_levels.copy_(saved["levels"])
-                    terrain.terrain_types.copy_(saved["types"])
                     self.command.role_rank.copy_(state["role_rank"])
                     self.command.forward_only.copy_(state["forward_only"])
                     # Preserve original terrain assignments separately from episode roles.
@@ -152,7 +165,9 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                 self.base.common_step_counter = saved["common_step_counter"]
                 torch.set_rng_state(state["torch_rng"].cpu())
                 if self.device.type == "cuda" and state["cuda_rng"]:
-                    torch.cuda.set_rng_state_all([rng.cpu() for rng in state["cuda_rng"]])
+                    index = self.device.index or 0
+                    if index < len(state["cuda_rng"]):
+                        torch.cuda.set_rng_state(state["cuda_rng"][index], self.device)
         self._apply_freeze()
         if restore:
             # During this reset all environments need fresh state and no stale travel promotion.
@@ -166,8 +181,16 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         return state.get("infos")
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
-        if self.teacher_perception is None:
-            raise ValueError("Provide --agent.ssr-checkpoint with an SSR baseline or bidirectional checkpoint")
+        if not self._training_initialized:
+            self._reset_training_state()
+        mode = self.mode or "scratch"
+        message = {
+            "scratch": "Training from Scratch",
+            "pretrained": "Training from original SSR weights",
+            "resume": "Resuming bidirectional SSR training",
+        }[mode]
+        print(f"[SSR] {message} | stage={self.curriculum.stage} | iteration={self.current_learning_iteration}",
+              flush=True)
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         try:
@@ -187,13 +210,14 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             "optimizer_lrs": {k: [g["lr"] for g in opt.param_groups]
                               for k, opt in self.alg.optimizers.items()},
             "trainable_parameters": [k for k, p in self.alg.models.named_parameters() if p.requires_grad],
-            "teacher_perception": self.teacher_perception.state_dict(),
-            "teacher_actor": self.teacher_actor.state_dict(),
+            "teacher_perception": self.teacher_perception.state_dict() if self.teacher_perception is not None else None,
+            "teacher_actor": self.teacher_actor.state_dict() if self.teacher_actor is not None else None,
             "best_forward": self.best_forward, "best_bidirectional": self.best_bidirectional,
             "baseline_forward": self.baseline_forward, "window_totals": self.window_totals,
             "role_rank": self.command.role_rank.cpu(),
             "forward_only": self.command.forward_only.cpu(),
             "original_types": self.command.original_types.cpu(),
+            "num_envs": self.env.num_envs,
             "rollout_steps": self.num_steps_per_env,
             "episode_length_s": float(self.base.cfg.episode_length_s),
         }
@@ -204,8 +228,13 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         rear, valid, xy = geom.rear_labels(data["root"], data["yaw"], self.cfg.rear_map_shape)
         covered = self.coverage.query(xy)
         history, depth = self.alg.inputs(obs)
-        z, v, self.teacher_hidden, _ = self.teacher_perception(history, depth, self.teacher_hidden)
-        teacher_action = self.teacher_actor.forward_original(torch.cat((history[:, -1], z, v), -1))
+        forward = history[:, -1, 6] > 0
+        teacher_valid = torch.zeros_like(forward)
+        teacher_action = history.new_zeros((len(history), self.env.num_actions))
+        if self.teacher_perception is not None:
+            z, v, self.teacher_hidden, _ = self.teacher_perception(history, depth, self.teacher_hidden)
+            teacher_action = self.teacher_actor.forward_original(torch.cat((history[:, -1], z, v), -1))
+            teacher_valid = self.teacher_ready & forward
         prediction = self.alg.perception.rear_decoder(self.alg.perception.rear_head(hidden))
         style = forward_style_pair(history[:, -2, 6], history[:, -1, 6])
         backwards = history[:, -1, 6] < 0
@@ -214,7 +243,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         eligible &= self.command.steps == self.curriculum.backward_steps
         return {
             "rear": rear.to(torch.float16), "rear_valid": valid, "rear_covered": covered,
-            "teacher_action": teacher_action, "teacher_valid": forward_only & (history[:, -1, 6] > 0),
+            "teacher_action": teacher_action, "teacher_valid": teacher_valid,
             "style_mask": style, "memory_prediction": prediction.to(torch.float16),
             "memory_eligible": eligible, "backward": backwards,
             "hidden_norm": hidden.norm(dim=-1).mean(),
@@ -228,7 +257,9 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         labels["next_style_mask"] = forward_style_pair(history[:, -2, 6], history[:, -1, 6])
         style_reward.mul_(labels["style_mask"])
         self.coverage.reset(done)
-        self.teacher_hidden.masked_fill_(done[:, None], 0)
+        if self.teacher_hidden is not None:
+            self.teacher_hidden.masked_fill_(done[:, None], 0)
+            self.teacher_ready |= done
         for name in ("phase", "progress", "furthest", "lateral", "treads_out", "treads_back",
                      "steps", "edge_direction", "forward_only"):
             labels["route_" + name] = terminal["route_" + name]
@@ -297,9 +328,13 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         # Bounded temporary memory for the pairwise edge distances.
         for start in range(0, len(predictions), 4):
             s = slice(start, start + 4)
-            errors, count = edge_totals(predictions[s], target[s], mask[s], cfg.rear_map_shape)
-            edge_sum += errors
-            edges += count
+            active = batch["memory_eligible"][s] & mask[s].any(-1)
+            if active.any():
+                errors, count = edge_totals(
+                    predictions[s][active], target[s][active], mask[s][active], cfg.rear_map_shape
+                )
+                edge_sum += errors
+                edges += count
         totals = {
             "episodes": int(eligible.sum()),
             "successful": int((success & eligible).sum()),
@@ -319,34 +354,44 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             return
         forward, baseline = self.evaluate_forward()
         metrics["Evaluation/forward_success"] = forward
-        metrics["Evaluation/teacher_forward_success"] = baseline
+        if baseline is not None:
+            metrics["Evaluation/teacher_forward_success"] = baseline
         if forward > self.best_forward:
             self.best_forward = forward
             if self.log_dir:
                 self.save(self.log_dir / "best_forward.pt")
         total = self.window_totals
         count = total["episodes"]
-        if count < manager.cfg.min_episodes:
+        if manager.stage != 0 and count < manager.cfg.min_episodes:
             return
         result = {
-            "episodes": count, "round_trip": total["successful"] / count,
-            "fall": total["falls"] / count,
+            "episodes": self.eval_env.num_envs if manager.stage == 0 else count,
+            "round_trip": total["successful"] / max(count, 1),
+            "fall": total["falls"] / max(count, 1),
             "rmse": (total["squares"] / total["pixels"]) ** 0.5 if total["pixels"] else 1.8,
             "edge_error": total["edge_sum"] / total["edges"] if total["edges"] else (
                 0.0 if manager.backward_steps == 0 else 1.8
             ),
-            "forward": forward, "baseline": baseline,
+            "forward": forward, "baseline": baseline if baseline is not None else 0.0,
         }
         score = (manager.difficulty, result["round_trip"])
-        if result["round_trip"] > 0 and baseline > 0 and forward >= manager.cfg.forward_retention * baseline:
+        if result["round_trip"] > 0 and baseline and forward >= manager.cfg.forward_retention * baseline:
             if score > self.best_bidirectional:
                 self.best_bidirectional = score
                 if self.log_dir:
                     self.save(self.log_dir / "best_bidirectional.pt")
         self.window_totals = {}
-        if baseline > 0 and manager.update(result):
+        previous_stage = manager.stage
+        # Stage 0 advances on fixed validation windows, independent of training episode counts.
+        if manager.update(result):
+            if previous_stage == 1 and manager.stage == 2 and self.teacher_perception is None:
+                self._build_teacher()
+                self.baseline_forward = forward
+                print("[SSR] Forward and flat reverse validated; captured frozen teacher", flush=True)
             self._apply_freeze()
             print(f"[SSR] curriculum stage {manager.stage}, difficulty {manager.difficulty}: {result}", flush=True)
+            if self.log_dir:
+                self.save_iteration(self.current_learning_iteration)
 
     @torch.no_grad()
     def evaluate_forward(self):
@@ -358,7 +403,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         with torch.random.fork_rng(devices=devices):
             if self.eval_env is None:
                 cfg = play_env_cfg()
-                cfg.scene.num_envs = 12
+                cfg.scene.num_envs = self.curriculum.cfg.forward_eval_envs
                 cfg.seed = 904
                 cfg.episode_length_s = 10.0
                 cfg.curriculum.clear()
@@ -368,8 +413,8 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             base = env.unwrapped
             terrain = base.scene.terrain
             ids = torch.arange(env.num_envs, device=self.device)
-            columns = 1 + ids.remainder(2)
-            levels = (ids // 2).remainder(min(3, terrain.terrain_origins.shape[0]))
+            columns = ids.remainder(3)
+            levels = (ids // 3).remainder(min(3, terrain.terrain_origins.shape[0]))
             terrain.terrain_types.copy_(columns)
             terrain.terrain_levels.copy_(levels)
             origins = terrain.terrain_origins[levels, columns].clone()
@@ -378,7 +423,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                 [terrain.cfg.terrain_generator.sub_terrains[name].platform_width / 2
                  for name in names[1:3]], device=self.device,
             )
-            origins[:, 0] += half_width[columns - 1] - 0.35
+            origins[:, 0] += torch.where(columns == 0, 0.0, half_width[(columns - 1).clamp_min(0)] - 0.35)
             terrain.env_origins.copy_(origins)
             base.scene.env_origins.copy_(origins)
             term = base.command_manager.get_term("base_velocity")
@@ -388,7 +433,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                 base.scene.env_origins.copy_(origins)
                 env.reset()
                 for index in range(env.num_envs):
-                    term.set_teleop_command(index, 0.35 + 0.10 * (index // 6), 0.0, 0.0)
+                    term.set_teleop_command(index, 0.35 + 0.10 * ((index // 3) % 2), 0.0, 0.0)
                 term.vel_command_b.copy_(term.teleop_command_b)
                 obs, _ = env.get_observations()
                 h = torch.zeros((env.num_envs, perception.hidden_dim), device=self.device)
@@ -410,15 +455,17 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                     signed_gain = (ground - start_height) * torch.where(columns == 1, 1, -1)
                     success |= (
                         ~ended & ~terminal["terminated"] & valid & (progress[:, 0] >= 0.95)
-                        & (progress[:, 1].abs() <= 0.45) & (signed_gain >= 0.06)
+                        & (progress[:, 1].abs() <= 0.45) & ((columns == 0) | (signed_gain >= 0.06))
                     )
                     ended |= done.bool() | success
                     h *= ~done.bool()[:, None]
                     if bool(ended.all()):
                         break
-                return success.float().mean().item()
+                # Require competence on every terrain, rather than averaging
+                # failures on one terrain away with scores from the others.
+                return success.float().reshape(-1, 3).mean(0).amin().item()
 
-            if self.baseline_forward is None:
+            if self.teacher_perception is not None and self.baseline_forward is None:
                 self.baseline_forward = trial(self.teacher_perception, self.teacher_actor)
             return trial(self.alg.perception, self.alg.actor_critic), self.baseline_forward
 

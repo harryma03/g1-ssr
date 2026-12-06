@@ -195,6 +195,11 @@ class SSRAlgorithm:
         # The mirrored behavior density is the pushforward of the ORIGINAL sampled policy.
         # Its log density equals the original logp under the signed permutation (|det M|=1).
         old_logp = flatten(batch["logp"]).repeat(2)
+        has_teacher = "teacher_valid" in batch and bool(batch["teacher_valid"].any())
+        if has_teacher:
+            targets = flatten(batch["teacher_action"])
+            teacher_mean = torch.cat((targets, m.action(targets)))
+            teacher_valid = flatten(batch["teacher_valid"]).repeat(2)
         old_mean = torch.cat((flatten(batch["mean"]), m.action(flatten(batch["mean"]))))
         old_std = torch.cat(
             (flatten(batch["std"]), flatten(batch["std"])[..., m.joint_index])
@@ -228,6 +233,11 @@ class SSRAlgorithm:
                 vloss = value_error.mean()
                 entropy = dist.entropy().sum(-1).mean()
                 loss = policy + cfg.value_coef * vloss - cfg.entropy_coef * entropy
+                if has_teacher:
+                    from .memory import masked_mean
+
+                    consistency = (dist.loc - teacher_mean[ids]).square().mean(-1)
+                    loss = loss + cfg.teacher_coef * masked_mean(consistency, teacher_valid[ids])
                 with torch.no_grad():
                     kl_per_sample = (
                         torch.log(dist.scale / old_std[ids])
@@ -298,58 +308,67 @@ class SSRAlgorithm:
         cfg = self.cfg
         t, n = batch["observation"].shape[:2]
         stats = []
+        has_teacher = "teacher_valid" in batch and bool(batch["teacher_valid"].any())
         for _ in range(cfg.auxiliary_epochs):
             for ids in torch.randperm(n, device=self.device).split(
                 cfg.auxiliary_env_batch
             ):
                 h = batch["initial_hidden"][ids].detach()
-                zs = []
-                vs = []
-                lvs = []
-                rear_maps = []
-                teacher_actions = []
-                for k in range(t):
-                    if k:
-                        h = h.masked_fill(batch["done"][k - 1, ids, None], 0)
-                    hist, depth = self.inputs(batch["observation"][k, ids].float())
-                    z, v, h, lv = self.perception(hist, depth, h)
-                    zs.append(z)
-                    vs.append(v)
-                    lvs.append(lv)
-                    if "rear" in batch:
-                        rear_maps.append(self.perception.rear_decoder(self.perception.rear_head(h)))
-                        teacher_actions.append(self.actor_critic.forward_original(
-                            torch.cat((hist[:, -1], z, v), -1)
-                        ))
-                target = {
-                    key: batch[key][:, ids]
-                    for key in (
-                        "hb",
-                        "hf",
-                        "hb_valid",
-                        "hf_valid",
-                        "next_proprio",
-                        "next_valid",
-                        "velocity",
+                chunk = getattr(cfg, "tbptt_steps", t)
+                for start in range(0, t, chunk):
+                    stop = min(start + chunk, t)
+                    zs = []
+                    vs = []
+                    lvs = []
+                    rear_maps = []
+                    teacher_actions = []
+                    for k in range(start, stop):
+                        if k:
+                            h = h.masked_fill(batch["done"][k - 1, ids, None], 0)
+                        hist, depth = self.inputs(batch["observation"][k, ids].float())
+                        z, v, h, lv = self.perception(hist, depth, h)
+                        zs.append(z)
+                        vs.append(v)
+                        lvs.append(lv)
+                        if "rear" in batch:
+                            rear_maps.append(self.perception.rear_decoder(self.perception.rear_head(h)))
+                        if has_teacher:
+                            teacher_actions.append(self.actor_critic.forward_original(
+                                torch.cat((hist[:, -1], z, v), -1)
+                            ))
+                    target = {
+                        key: batch[key][start:stop, ids]
+                        for key in (
+                            "hb",
+                            "hf",
+                            "hb_valid",
+                            "hf_valid",
+                            "next_proprio",
+                            "next_valid",
+                            "velocity",
+                        )
+                    }
+                    loss, parts = self.perception.prediction_loss(
+                        torch.stack(zs), torch.stack(lvs), torch.stack(vs), target, cfg
                     )
-                }
-                loss, parts = self.perception.prediction_loss(
-                    torch.stack(zs), torch.stack(lvs), torch.stack(vs), target, cfg
-                )
-                if rear_maps:
-                    from .memory import memory_loss
+                    if rear_maps:
+                        from .memory import memory_loss
 
-                    extra_loss, extra_parts = memory_loss(
-                        torch.stack(rear_maps), torch.stack(teacher_actions), batch, ids, cfg
-                    )
-                    loss = loss + extra_loss
-                    parts.update(extra_parts)
-                # Consistency differentiates through the original actor into perception.
-                # Only the prediction optimizer owns and updates the perception parameters.
-                self._step(loss, "prediction", self.perception)
-                if teacher_actions:
-                    self.optimizers["ppo"].zero_grad(set_to_none=True)
-                stats.append({k: v.detach().item() for k, v in parts.items()})
+                        extra_loss, extra_parts = memory_loss(
+                            torch.stack(rear_maps),
+                            torch.stack(teacher_actions) if has_teacher else None,
+                            batch, ids, cfg,
+                            slice(start, stop),
+                        )
+                        loss = loss + extra_loss
+                        parts.update(extra_parts)
+                    # Consistency differentiates through the original actor into perception.
+                    # Only the prediction optimizer owns and updates the perception parameters.
+                    self._step(loss, "prediction", self.perception)
+                    if teacher_actions:
+                        self.optimizers["ppo"].zero_grad(set_to_none=True)
+                    h = h.detach()
+                    stats.append({k: v.detach().item() for k, v in parts.items()})
         return (
             {"Prediction/" + k: sum(s[k] for s in stats) / len(stats) for k in stats[0]}
             if stats

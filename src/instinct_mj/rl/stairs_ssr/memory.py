@@ -48,17 +48,19 @@ def masked_mean(value, mask):
     return torch.where(mask, value, 0).sum() / mask.sum().clamp_min(1)
 
 
-def memory_loss(prediction, student, batch, ids, cfg):
-    target = batch["rear"][:, ids]
-    mask = batch["rear_valid"][:, ids] & batch["rear_covered"][:, ids]
-    backward = (batch["actor"][:, ids, 6] < 0)[..., None]
+def memory_loss(prediction, student, batch, ids, cfg, steps=slice(None)):
+    target = batch["rear"][steps, ids]
+    mask = batch["rear_valid"][steps, ids] & batch["rear_covered"][steps, ids]
+    backward = (batch["actor"][steps, ids, 6] < 0)[..., None]
     weight = torch.where(backward, cfg.backward_map_weight, 1.0)
     error = (prediction - target).square()
     reconstruction = masked_mean(error * weight, mask)
-    consistency = masked_mean(
-        (student - batch["teacher_action"][:, ids]).square().mean(-1),
-        batch["teacher_valid"][:, ids],
-    )
+    consistency = reconstruction.new_zeros(())
+    if student is not None:
+        consistency = masked_mean(
+            (student - batch["teacher_action"][steps, ids]).square().mean(-1),
+            batch["teacher_valid"][steps, ids],
+        )
     return cfg.rear_map_coef * reconstruction + cfg.teacher_coef * consistency, {
         "rear_map_loss": reconstruction,
         "forward_teacher_consistency": consistency,

@@ -6,27 +6,24 @@
 
 ## 训练与续训
 
-以下命令在已安装项目、mjlab、InstinctRL 和 CUDA 运行时的仓库根目录执行。使用原版
-`g1-stairs-ssr-v1` 的训练 checkpoint。首次启动时会打印已加载、新增、缺失和不兼容的键。
-旧 optimizer 不迁移。AMP 张量尺寸改变时会重新初始化判别器并打印报告。
+在仓库根目录使用 [README 的 uv 环境](../README.md#环境配置)运行。默认模式为 `scratch`，随机初始化模型和优化器。传入权重后可省略 `--mode`，启动器会按 checkpoint 格式判断 `pretrained` 或 `resume`。
 
 ```bash
-# 先小规模检查完整的 256 步采样和优化路径
-python scripts/stairs/train_bidirectional_ssr.py --checkpoint /path/to/ssr.pt --num-envs 16 --max-iterations 2
+# 16 个环境验证完整的 256 步采样与优化
+MUJOCO_GL=egl uv run --locked --python 3.11 python scripts/stairs/train_bidirectional_ssr.py --num-envs 16 --max-iterations 2 --device cuda:0
 
-# 在目标 GPU 上测正式环境数量的峰值显存
-python scripts/stairs/train_bidirectional_ssr.py --checkpoint /path/to/ssr.pt --num-envs 1024 --max-iterations 1
+# 正式从零训练
+MUJOCO_GL=egl uv run --locked --python 3.11 python scripts/stairs/train_bidirectional_ssr.py --num-envs 4096 --num-steps-per-env 256 --episode-length-s 30 --max-iterations 30000 --device cuda:0
 
-# 一次启动，按实际指标推进全部课程
-python scripts/stairs/train_bidirectional_ssr.py --checkpoint /path/to/ssr.pt --num-envs 1024 --max-iterations 10000
-
-# 从保存的迭代数和课程继续，10000 表示累计目标
-python scripts/stairs/train_bidirectional_ssr.py --checkpoint /path/to/run/last.pt --num-envs 1024 --max-iterations 10000
+# 续训，30000 为累计迭代上限
+MUJOCO_GL=egl uv run --locked --python 3.11 python scripts/stairs/train_bidirectional_ssr.py --mode resume --checkpoint /path/to/run/last.pt --max-iterations 30000 --device cuda:0
 ```
+
+`pretrained` 可选用原版 `g1-stairs-ssr-v1` 权重初始化。加载结果会列出已加载、新增、缺失及不兼容的参数。优化器从头创建；AMP 张量尺寸不同时重新初始化判别器。
 
 默认 episode 为 30 秒，每环境 rollout 为 256 步，GRU 宽度为 256，rear latent 为 32，
 rear map 为 19×11，重建损失权重为 2.0。启动脚本的 `--help` 列出这些参数的覆盖方式。
-每次运行的 rollout 和网络维度在启动时固定。原版权重迁移需要保持 GRU 宽度 256 才能完整
+预测更新默认按 32 步做 TBPTT，段间保留 hidden 数值并截断梯度。每次运行的 rollout 和网络维度在启动时固定。原版权重迁移需要保持 GRU 宽度 256 才能完整
 复用对应张量。可用 `--auxiliary-env-batch` 缩小按时间重放时的环境批次。
 通用训练入口的代理配置在 `G1BidirectionalSSRRunnerCfg`，课程阈值在
 `BidirectionalCurriculumCfg`。日志和权重位于 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。
@@ -39,22 +36,19 @@ rear map 为 19×11，重建损失权重为 2.0。启动脚本的 `--help` 列�
 
 | 阶段 | 主往返课程 | 仅前进环境目标占比 | 参数更新 |
 | --- | --- | --- | --- |
-| 1 | 平地前进、暂停、后退 | 50% | 后方地图分支、后退残差和 Critic |
-| 2 | 一级到二级台阶 | 45% | 增加低学习率的原感知和 GRU |
-| 3 | 逐级扩展到五级台阶 | 35% | 延续同一模型和优化器 |
-| 4 | 不同踏面和高度、非均匀台阶、随机反向时机和暂停 | 30% | 延续同一模型和优化器 |
+| 0 | 平地前进、正向上楼和下楼 | 100% | 前进策略、感知、Critic 和后方地图 |
+| 1 | 加入平地前进、暂停和后退 | 50% | 混合训练，达标后保存冻结 Teacher |
+| 2 | 逐级加入一到两级台阶 | 45% | 后方地图和往返策略，感知降低学习率 |
+| 3 | 逐级扩展至三到五级台阶 | 35% | 延续模型和优化器 |
+| 4 | 随机切换、暂停、后退速度与台阶几何 | 30% | 延续模型和优化器 |
 
 各环境在自己的 episode reset 时采用当前配比和地形课程。始终有固定环境承担仅前进任务。
 课程同时保留较简单的往返样本。往返成功依据实际通过的路线边缘、回到起点附近和未跌倒，
 上行或下行依据实际地形高差和行进方向。台阶数与地形进度在 episode 内记录。基于真实 rollout 的
-滑动窗口以及独立固定前进测试做升级与回退。回退冻结原感知时保留 Adam 的动量。
-往返组推进阈值默认 85% 成功、10% 跌倒、5 cm rear RMSE、10 cm 边缘误差，
-并要求 student 保留至少 95% 的固定测试基线成功率。
+滑动窗口和独立固定前进测试推进课程。默认每 50 次迭代验证一次。Stage 0 要求固定平地、上楼和下楼三组中最低成功率达到 85%。Stage 1 继续要求前进达标，同时要求平地往返成功率达到 85%、跌倒率至多 10%。默认使用 5 个窗口。
+Stage 2 起逐级要求往返成功率至少 85%、跌倒率至多 10%、rear RMSE 至多 5 cm、边缘误差至多 10 cm，并保留至少 95% 的 Teacher 固定前进成绩。持续退化可回退至 Stage 1。
 
-原版 MoE Actor 和探索标准差保持冻结。Critic 从阶段 1 更新。教师与学生从同一观测序列推进
-各自的 hidden。教师动作在取样时计算，感知优化时在仅前进样本计算一致性损失，
-梯度经固定 Actor 传到感知及 GRU。方向变化、暂停和 rollout 边界延续 hidden，
-只有 episode 结束时按环境清零。PPO 仍使用采样时的 latent、动作和 log probability。
+Stage 0 就训练 MoE Actor、感知和 Critic。Teacher 在 Stage 1 达标进入 Stage 2 时从 Student 复制并冻结。Teacher 和 Student 使用同一观测序列推进各自的 hidden，Teacher 从下一次 episode 重置后开始提供正向动作监督。方向变化、暂停和 rollout 边界延续 hidden，真实 episode 结束时按环境清零。PPO 仍使用采样时的 latent、动作和 log probability。
 后退和跨边界的 AMP 样本通过 mask 排除 style GAE、value loss、判别器训练及 replay。
 
 地图监督采用训练相机射线为每个 episode 标记观察覆盖，另由 terrain sampler 标记数据有效性。
@@ -70,7 +64,7 @@ rear map 为 19×11，重建损失权重为 2.0。启动脚本的 `--help` 列�
 | Action | 29 | 29 |
 
 后退残差以 `clamp(-cmd_vx / 0.15, 0, 1)` 加到原动作均值。
-Checkpoint 包含网络、教师、优化器、课程及滑动窗口、最佳成绩、学习率和冻结状态。
+Checkpoint 包含迭代数、网络、可选教师、优化器、课程及滑动窗口、最佳成绩和学习率。
 周期保存与正常结束更新 `last.pt`，中断另写 `model_interrupted.pt`。满足前进或双向评分条件时更新相应的
 `best_forward.pt` 和 `best_bidirectional.pt`。续训重新 reset 仿真与两个 hidden。
 

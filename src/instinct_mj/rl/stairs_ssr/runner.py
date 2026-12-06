@@ -159,7 +159,7 @@ class StairsSSRRunner:
         self.targets.observe(
             terminal["sole"][..., :2], terminal["contact"], support, done
         )
-        self.hidden = h.masked_fill(done[:, None], 0)
+        self.hidden = h.detach().masked_fill(done[:, None], 0)
         record = {
             "observation": obs.to(torch.float16),
             "actor": actor,
@@ -209,7 +209,7 @@ class StairsSSRRunner:
         else:
             obs = self._observations["policy"]
         critic = self._observations["critic"]
-        start = self.hidden.clone()
+        start = self.hidden.detach().clone()
         batch = {}
         self.alg.models.eval()
         for step in range(self.num_steps_per_env):
@@ -236,13 +236,13 @@ class StairsSSRRunner:
                 # Measured 2026-11-19 01:30: any non-zero noise from the start keeps the stairs below
                 # the v57 baseline (6/8). So the capability is rebuilt clean first, then the noise fades
                 # in: 1500 clean iterations, then 0 -> 1 over the next 3000.
-                elapsed = iteration - start + 1
+                elapsed = iteration + 1
                 dr = min(1.0, max(0.0, (elapsed - DR_RAMP_START) / max(1, DR_RAMP_ITERATIONS)))
                 self.base.unwrapped._ssr_dr_scale = dr
                 # 2026-11-19 18:45: style warm-up (see algorithm.update_ppo). 0 -> 1 over the first
                 # STYLE_WARMUP iterations so a re-initialised discriminator cannot rewrite the gait.
                 warm = float(os.environ.get("INSTINCT_SSR_STYLE_WARMUP", "800"))
-                self.alg.style_scale = min(1.0, (iteration - start + 1) / max(warm, 1.0)) if warm > 0 else 1.0
+                self.alg.style_scale = min(1.0, elapsed / max(warm, 1.0)) if warm > 0 else 1.0
                 batch = self.collect()
                 self.alg.models.train()
                 metrics = self.alg.update(batch, self.targets)

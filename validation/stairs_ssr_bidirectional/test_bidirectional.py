@@ -56,6 +56,7 @@ class BidirectionalTests(unittest.TestCase):
         runner.alg, runner.cfg = new, new.cfg
         runner.joint_names, runner.device = joint_names(), torch.device("cpu")
         runner.log_dir, runner.hidden = None, torch.zeros(2, 256)
+        runner.mode = runner.teacher_perception = None
         runner.curriculum = BidirectionalCurriculumManager(BidirectionalCurriculumCfg())
         runner._configure_optimizers()
         with tempfile.TemporaryDirectory() as directory:
@@ -67,6 +68,8 @@ class BidirectionalTests(unittest.TestCase):
 
             with redirect_stdout(StringIO()):
                 runner.load(path)
+        self.assertEqual(runner.mode, "pretrained")
+        self.assertIsNone(runner.teacher_perception)
         obs = torch.randn(2, 2064)
         obs[:, 7 * 96 + 6] = torch.tensor([0.4, -0.25])
         h = torch.randn(2, 256)
@@ -85,9 +88,21 @@ class BidirectionalTests(unittest.TestCase):
         manager = BidirectionalCurriculumManager(cfg)
         sample = dict(episodes=2, round_trip=0.9, fall=0.05, rmse=0.02,
                       edge_error=0.05, forward=0.95, baseline=1.0)
+        self.assertEqual(manager.stage, 0)
+        self.assertEqual(manager.forward_only_ratio, 1.0)
+        for _ in range(5):
+            self.assertFalse(manager.update({**sample, "forward": 0.5}))
+        forward_only = dict(sample, episodes=0, round_trip=0.0)
+        self.assertFalse(manager.update(forward_only))
+        self.assertTrue(manager.update(forward_only))
+        self.assertEqual(manager.stage, 1)
+        for _ in range(4):
+            self.assertFalse(manager.update(dict(sample, round_trip=0.5)))
+        while manager.stage < 2:
+            manager.update(sample)
         for _ in range(5):
             self.assertFalse(manager.update({**sample, "rmse": 0.06}))
-        while manager.difficulty < 6:
+        for _ in range(2 * (6 - manager.difficulty)):
             manager.update(sample)
             self.assertGreaterEqual(manager.forward_only_ratio, 0.3)
         copy = BidirectionalCurriculumManager(cfg)
@@ -175,12 +190,15 @@ class BidirectionalTests(unittest.TestCase):
         self.assertTrue(critic.requires_grad)
         opt = runner.alg.optimizers["prediction"]
         params = tuple(opt.param_groups[1]["params"])
-        self.assertFalse(params[0].requires_grad)
-        self.assertEqual(opt.param_groups[1]["lr"], 0)
+        self.assertTrue(params[0].requires_grad)
+        self.assertEqual(opt.param_groups[1]["lr"], runner.cfg.learning_rate)
+        self.assertTrue(next(runner.alg.actor_critic.experts.parameters()).requires_grad)
+        self.assertFalse(next(runner.alg.actor_critic.residual.parameters()).requires_grad)
         runner.curriculum.difficulty = 1
         runner._apply_freeze()
         self.assertTrue(params[0].requires_grad)
-        self.assertGreater(opt.param_groups[1]["lr"], 0)
+        self.assertEqual(opt.param_groups[1]["lr"], runner.cfg.learning_rate * runner.cfg.perception_lr_scale)
+        self.assertTrue(next(runner.alg.actor_critic.residual.parameters()).requires_grad)
         opt.zero_grad(set_to_none=True)
         params[0].sum().backward()
         opt.step()
@@ -213,6 +231,10 @@ class BidirectionalTests(unittest.TestCase):
                     raise AssertionError(task)
                 return Config()
 
+        scratch = launcher.training_config(launcher.parse_args([]), Config)
+        self.assertEqual(scratch.agent.ssr_mode, "scratch")
+        self.assertIsNone(scratch.agent.ssr_checkpoint)
+        self.assertEqual(scratch.num_envs, 4096)
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "baseline.pt"
             checkpoint.touch()
@@ -231,6 +253,7 @@ class BidirectionalTests(unittest.TestCase):
 
     def test_ppo_and_prediction_update_with_finite_gradients(self):
         alg = algorithm()
+        alg.cfg.tbptt_steps = 2
         obs = torch.randn(4, 2, 2064)
         obs[:, :, 7 * 96 + 6] = torch.tensor([0.4, -0.25])
         hidden = torch.zeros(2, 256)

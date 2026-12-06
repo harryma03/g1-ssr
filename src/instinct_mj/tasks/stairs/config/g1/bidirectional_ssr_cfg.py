@@ -39,7 +39,7 @@ def agent_cfg():
 
 def env_cfg(play=False):
     cfg = baseline_env_cfg(play=play)
-    cfg.scene.num_envs = 1 if play else 1024
+    cfg.scene.num_envs = 1 if play else 4096
     cfg.episode_length_s = 30.0
     command = cfg.commands["base_velocity"]
     if play:

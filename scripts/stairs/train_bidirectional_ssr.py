@@ -6,14 +6,17 @@ from pathlib import Path
 
 
 TASK = "Instinct-stairs-Bidirectional-SSR-G1-v0"
+DEFAULT_NUM_ENVS = 4096
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True,
-                        help="original SSR checkpoint or bidirectional training checkpoint")
-    parser.add_argument("--num-envs", type=int, default=1024)
-    parser.add_argument("--max-iterations", type=int, default=10000,
+    parser.add_argument("--checkpoint", type=Path,
+                        help="original SSR checkpoint (pretrained) or bidirectional checkpoint (resume)")
+    parser.add_argument("--mode", choices=("scratch", "pretrained", "resume"),
+                        help="defaults to scratch or is inferred from the checkpoint format")
+    parser.add_argument("--num-envs", type=int, help="defaults to 4096 or the saved count on resume")
+    parser.add_argument("--max-iterations", type=int, default=30000,
                         help="target total iterations, including those already completed on resume")
     parser.add_argument("--num-steps-per-env", type=int)
     parser.add_argument("--episode-length-s", type=float)
@@ -24,15 +27,22 @@ def parse_args(argv=None):
     parser.add_argument("--auxiliary-env-batch", type=int)
     parser.add_argument("--device")
     args = parser.parse_args(argv)
-    if args.num_envs < 2 or args.max_iterations < 1:
+    if (args.num_envs is not None and args.num_envs < 2) or args.max_iterations < 1:
         parser.error("use at least 2 environments and 1 training iteration")
     if args.num_steps_per_env is not None and args.num_steps_per_env < 1:
         parser.error("--num-steps-per-env must be positive")
     if args.episode_length_s is not None and args.episode_length_s <= 0:
         parser.error("--episode-length-s must be positive")
-    args.checkpoint = args.checkpoint.expanduser().resolve()
-    if not args.checkpoint.is_file():
-        parser.error(f"checkpoint does not exist: {args.checkpoint}")
+    if args.checkpoint is None:
+        if args.mode in ("pretrained", "resume"):
+            parser.error(f"--mode {args.mode} requires --checkpoint")
+        args.mode = "scratch"
+    else:
+        if args.mode == "scratch":
+            parser.error("--mode scratch does not accept --checkpoint")
+        args.checkpoint = args.checkpoint.expanduser().resolve()
+        if not args.checkpoint.is_file():
+            parser.error(f"checkpoint does not exist: {args.checkpoint}")
     return args
 
 
@@ -46,7 +56,8 @@ def training_config(args, config_type, resume=None):
         )
         agent.num_steps_per_env = resume["rollout_steps"]
         cfg.env.episode_length_s = resume.get("episode_length_s", cfg.env.episode_length_s)
-    agent.ssr_checkpoint = str(args.checkpoint)
+    agent.ssr_checkpoint = str(args.checkpoint) if args.checkpoint else None
+    agent.ssr_mode = args.mode
     agent.max_iterations = args.max_iterations
     if args.num_steps_per_env is not None:
         agent.num_steps_per_env = args.num_steps_per_env
@@ -59,18 +70,31 @@ def training_config(args, config_type, resume=None):
         if value is not None:
             updates[key] = value
     agent.ssr = replace(agent.ssr, **updates)
-    return replace(cfg, num_envs=args.num_envs, device=args.device)
+    num_envs = args.num_envs or (resume or {}).get("num_envs", DEFAULT_NUM_ENVS)
+    return replace(cfg, num_envs=num_envs, device=args.device)
 
 
 def main(argv=None):
     args = parse_args(argv)
-    import torch
+    from instinct_mj.rl.stairs_ssr.bidirectional import BidirectionalSSRRunner
     from instinct_mj.scripts.instinct_rl.train import TrainConfig, launch_training
 
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
-    resume = checkpoint if checkpoint.get("format") == "g1-stairs-ssr-bidirectional-v1" else None
+    resume = None
+    if args.checkpoint is not None:
+        import torch
+
+        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        mode = BidirectionalSSRRunner.checkpoint_mode(checkpoint.get("format"))
+        if args.mode is not None and args.mode != mode:
+            raise SystemExit(f"--mode {args.mode} conflicts with checkpoint mode {mode}")
+        args.mode = mode
+        if mode == "resume":
+            resume = {key: checkpoint[key] for key in ("ssr_config", "curriculum_config", "rollout_steps")}
+            resume["num_envs"] = checkpoint.get("num_envs", len(checkpoint["role_rank"]))
+            if "episode_length_s" in checkpoint:
+                resume["episode_length_s"] = checkpoint["episode_length_s"]
+        del checkpoint
     cfg = training_config(args, TrainConfig, resume)
-    del checkpoint, resume
     launch_training(TASK, cfg)
 
 

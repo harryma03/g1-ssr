@@ -14,6 +14,9 @@ class BidirectionalCurriculumCfg:
     rmse: float = 0.05
     edge_error: float = 0.10
     forward_retention: float = 0.95
+    forward_success: float = 0.85
+    flat_reverse_success: float = 0.85
+    forward_eval_envs: int = 12
     downgrade_windows: int = 3
     downgrade_success_margin: float = 0.20
     downgrade_fall_margin: float = 0.10
@@ -24,6 +27,10 @@ class BidirectionalCurriculumCfg:
     hold_max_s: tuple[float, float, float, float] = (0.4, 1.0, 1.0, 3.0)
 
     def __post_init__(self):
+        if self.forward_eval_envs < 3 or self.forward_eval_envs % 3:
+            raise ValueError("forward_eval_envs must be a positive multiple of three")
+        if not all(0 < x <= 1 for x in (self.forward_success, self.flat_reverse_success)):
+            raise ValueError("Forward and flat reverse thresholds must be in (0, 1]")
         self.forward_ratios = tuple(self.forward_ratios)
         self.backward_speeds = tuple(self.backward_speeds)
         self.hold_max_s = tuple(self.hold_max_s)
@@ -41,39 +48,48 @@ class BidirectionalCurriculumManager:
     # Stage 2 covers one and two treads. Stage 3 covers three through five.
     def __init__(self, cfg):
         self.cfg = cfg
-        self.difficulty = 0
+        self.difficulty = -1
         self.windows = deque(maxlen=cfg.window_size)
         self.bad_windows = 0
 
     @property
     def stage(self):
-        return (1, 2, 2, 3, 3, 3, 4)[self.difficulty]
+        return (0, 1, 2, 2, 3, 3, 3, 4)[self.difficulty + 1]
 
     @property
     def backward_steps(self):
-        return min(self.difficulty, 5)
+        return max(0, min(self.difficulty, 5))
 
     @property
     def forward_only_ratio(self):
-        return self.cfg.forward_ratios[self.stage - 1]
+        return 1.0 if self.stage == 0 else self.cfg.forward_ratios[self.stage - 1]
 
     @property
     def backward_speed(self):
-        return self.cfg.backward_speeds[self.stage - 1]
+        return 0.0 if self.stage == 0 else self.cfg.backward_speeds[self.stage - 1]
 
     def update(self, sample):
         cfg = self.cfg
-        if sample["episodes"] < cfg.min_episodes:
+        if self.stage != 0 and sample["episodes"] < cfg.min_episodes:
             return False
         self.windows.append(dict(sample))
         if len(self.windows) < cfg.window_size:
             return False
         mean = {key: fmean(w[key] for w in self.windows) for key in sample}
-        eligible = (
-            mean["round_trip"] >= cfg.success and mean["fall"] <= cfg.fall
-            and mean["rmse"] <= cfg.rmse and mean["edge_error"] <= cfg.edge_error
-            and mean["forward"] >= cfg.forward_retention * mean["baseline"]
-        )
+        forward_ready = mean["forward"] >= cfg.forward_success and sample["forward"] >= cfg.forward_success
+        if self.stage == 0:
+            eligible = forward_ready
+        elif self.stage == 1:
+            eligible = (
+                forward_ready and mean["round_trip"] >= cfg.flat_reverse_success
+                and mean["fall"] <= cfg.fall
+            )
+        else:
+            eligible = (
+                forward_ready and mean["round_trip"] >= cfg.success and mean["fall"] <= cfg.fall
+                and mean["rmse"] <= cfg.rmse and mean["edge_error"] <= cfg.edge_error
+                and mean["forward"] >= cfg.forward_retention * mean["baseline"]
+            )
         poor = (
             mean["round_trip"] < cfg.success - cfg.downgrade_success_margin
             or mean["fall"] > cfg.fall + cfg.downgrade_fall_margin
@@ -83,7 +99,7 @@ class BidirectionalCurriculumManager:
         old = self.difficulty
         if eligible:
             self.difficulty = min(old + 1, 6)
-        elif self.bad_windows >= cfg.downgrade_windows:
+        elif old > 0 and self.bad_windows >= cfg.downgrade_windows:
             self.difficulty = max(old - 1, 0)
         if self.difficulty == old:
             return False

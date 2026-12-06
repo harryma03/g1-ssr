@@ -112,6 +112,7 @@ class BidirectionalSSRConfig(SSRConfig):
     perception_lr_scale: float = 0.1
     auxiliary_env_batch: int = 8
     mini_batches: int = 64
+    tbptt_steps: int = 32
 
     def __post_init__(self):
         self.rear_map_shape = tuple(self.rear_map_shape)
@@ -119,17 +120,18 @@ class BidirectionalSSRConfig(SSRConfig):
             raise ValueError("Equivariant hidden and rear latent widths must be positive and even")
         if len(self.rear_map_shape) != 2 or min(self.rear_map_shape) < 2:
             raise ValueError("Rear map requires at least two samples per axis")
-        if self.auxiliary_env_batch < 1:
-            raise ValueError("auxiliary_env_batch must be positive")
+        if min(self.auxiliary_env_batch, self.tbptt_steps) < 1:
+            raise ValueError("auxiliary_env_batch and tbptt_steps must be positive")
 
 
 @dataclass
 class G1BidirectionalSSRRunnerCfg(G1StairsSSRRunnerCfg):
     num_steps_per_env: int = 256
-    max_iterations: int = 10000
+    max_iterations: int = 30000
     experiment_name: str = "g1_stairs_bidirectional_ssr"
     ssr: BidirectionalSSRConfig = field(default_factory=BidirectionalSSRConfig)
     bidirectional_curriculum: BidirectionalCurriculumCfg = field(
         default_factory=BidirectionalCurriculumCfg
     )
     ssr_checkpoint: str | None = None
+    ssr_mode: str | None = None
