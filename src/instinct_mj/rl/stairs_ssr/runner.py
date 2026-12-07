@@ -373,42 +373,7 @@ class StairsSSRRunner:
                     for name, value in metrics.items():
                         self.writer.add_scalar(name, value, iteration + 1)
                 if (iteration + 1) % int(self.train_cfg.get("log_interval", 1)) == 0:
-                    reward_context = " ".join(
-                        f"{label}={metrics[key]:.4g}"
-                        for label, key in (
-                            ("style_when_active", "AMP/style_reward_when_active"),
-                            ("style_active_fraction", "AMP/style_active_fraction"),
-                            ("style_weight_scale", "Train/style_scale"),
-                            ("episode_length_s", "Train/episode_length_s"),
-                            ("fall_rate", "Termination/fall_rate"),
-                            ("forward_velocity_mae", "Tracking/forward_velocity_error"),
-                        )
-                        if key in metrics
-                    )
-                    print(
-                        f"[SSR] iter {iteration + 1} task={metrics['Reward/task']:.4f} foothold={metrics['Reward/foothold']:.4f} "
-                        f"style={metrics['Reward/style']:.4f} {reward_context} labels={self.targets.seen} "
-                        f"time={metrics['Train/seconds']:.2f}s fps={metrics['Train/environment_steps_per_s']:.0f}",
-                        flush=True,
-                    )
-                    episode_rewards = " ".join(
-                        f"{key.removeprefix('Episode_Reward/').removesuffix('/sum')}={value:.4g}"
-                        for key, value in sorted(metrics.items())
-                        if key.startswith("Episode_Reward/") and key.endswith("/sum")
-                    )
-                    if episode_rewards:
-                        print(f"[SSR] iter {iteration + 1} episode_reward_sums {episode_rewards}", flush=True)
-                    if "Prediction/terrain_reconstruction_loss" in metrics:
-                        prediction_log = " ".join(
-                            f"{key}={metrics[f'Prediction/{key}']:.5g}"
-                            for key in (
-                                "terrain_reconstruction_loss", "front_map_rmse", "rear_map_rmse",
-                                "history_visible_rear_map_rmse", "tbptt_steps", "sequences",
-                                "micro_batches", "optimizer_steps", "gru_gradient_norm",
-                            )
-                            if f"Prediction/{key}" in metrics
-                        )
-                        print(f"[SSR] iter {iteration + 1} prediction {prediction_log}", flush=True)
+                    self.print_iteration_metrics(iteration + 1, metrics)
                 if (
                     self.log_dir
                     and (iteration + 1) % int(self.train_cfg.get("save_interval", 1000))
@@ -424,6 +389,45 @@ class StairsSSRRunner:
         finally:
             if self.writer:
                 self.writer.flush()
+
+    def print_iteration_metrics(self, iteration, metrics):
+        lines = [f"[SSR] iter {iteration}"]
+        for name in ("task", "foothold", "style"):
+            lines.append(f"  {name}={metrics[f'Reward/{name}']:.4f}")
+        for label, key in (
+            ("style_when_active", "AMP/style_reward_when_active"),
+            ("style_active_fraction", "AMP/style_active_fraction"),
+            ("style_weight_scale", "Train/style_scale"),
+            ("episode_length_s", "Train/episode_length_s"),
+            ("fall_rate", "Termination/fall_rate"),
+            ("forward_velocity_mae", "Tracking/forward_velocity_error"),
+        ):
+            if key in metrics:
+                lines.append(f"  {label}={metrics[key]:.4g}")
+        lines.extend((
+            f"  labels={self.targets.seen}",
+            f"  time={metrics['Train/seconds']:.2f}s",
+            f"  fps={metrics['Train/environment_steps_per_s']:.0f}",
+        ))
+        episode_rewards = [
+            f"    {key.removeprefix('Episode_Reward/').removesuffix('/sum')}={value:.4g}"
+            for key, value in sorted(metrics.items())
+            if key.startswith("Episode_Reward/") and key.endswith("/sum")
+        ]
+        if episode_rewards:
+            lines.append("  episode_reward_sums")
+            lines.extend(episode_rewards)
+        if "Prediction/terrain_reconstruction_loss" in metrics:
+            lines.append("  prediction")
+            for name in (
+                "terrain_reconstruction_loss", "front_map_rmse", "rear_map_rmse",
+                "history_visible_rear_map_rmse", "tbptt_steps", "sequences",
+                "micro_batches", "optimizer_steps", "gru_gradient_norm",
+            ):
+                key = f"Prediction/{name}"
+                if key in metrics:
+                    lines.append(f"    {name}={metrics[key]:.5g}")
+        print("\n".join(lines), flush=True)
 
     def save_iteration(self, iteration):
         self.save(self.log_dir / f"model_{iteration}.pt")

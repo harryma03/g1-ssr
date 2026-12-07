@@ -305,7 +305,10 @@ class BidirectionalTests(unittest.TestCase):
         runner = StairsSSRRunner.__new__(StairsSSRRunner)
         allocations = []
         runner.collect = collect
-        runner.alg = types.SimpleNamespace(models=torch.nn.Identity(), update=lambda *_: {})
+        runner.alg = types.SimpleNamespace(
+            models=torch.nn.Identity(),
+            update=lambda *_: {"Prediction/terrain_reconstruction_loss": 0.25, "Prediction/tbptt_steps": 128},
+        )
         runner.current_learning_iteration = 0
         runner.env = types.SimpleNamespace(num_envs=2)
         runner.num_steps_per_env = 2
@@ -320,8 +323,9 @@ class BidirectionalTests(unittest.TestCase):
         output = StringIO()
         with redirect_stdout(output):
             runner.learn(3)
-        self.assertIn("task=0.0000 foothold=0.0000 style=0.0000", output.getvalue())
-        self.assertIn("episode_reward_sums tracking=1.25", output.getvalue())
+        self.assertIn("[SSR] iter 1\n  task=0.0000\n  foothold=0.0000\n  style=0.0000\n", output.getvalue())
+        self.assertIn("  episode_reward_sums\n    tracking=1.25\n", output.getvalue())
+        self.assertIn("  prediction\n    terrain_reconstruction_loss=0.25\n    tbptt_steps=128\n", output.getvalue())
         self.assertEqual(len(allocations), 3)
         self.assertIsNone(allocations[-1]())
 
