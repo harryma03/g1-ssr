@@ -32,6 +32,7 @@ class TerrainGeometry:
         self.heights = torch.as_tensor(heights, dtype=torch.float32, device=device)[
             None, None
         ]
+        self.sole_offset_tensor = self.heights.new_tensor(self.sole_offset)
         self.x0, self.y0 = float(x0), float(y0)
         x, y = torch.meshgrid(
             torch.linspace(-0.5, 1.2, 18, device=device),
@@ -136,22 +137,20 @@ class TerrainGeometry:
         labels_seen,
         cfg,
     ):
-        mean, sigma = model(state, action)
-        local = mean[:, :, None, :] + sigma[:, :, None, None] * self.gaussian_offsets
-        candidates = root[:, None, None, :2] + rotate_xy(local, yaw[:, None, None])
-        expected = (
-            self.deficiency(
-                candidates, foot_yaw[:, :, None], cfg.support_height_tolerance
-            )
-            * self.gaussian_weights
-        ).sum(-1)
         stance = self.deficiency(
             sole[..., :2], foot_yaw, cfg.support_height_tolerance, sole[..., 2]
         )
-        enabled = (levels >= cfg.guidance_min_level) & (
-            labels_seen >= cfg.guidance_min_labels
-        )
-        rho = torch.where(contact, stance, expected * enabled[:, None])
+        airborne = torch.zeros_like(stance)
+        if labels_seen >= cfg.guidance_min_labels:
+            mean, sigma = model(state, action)
+            local = mean[:, :, None, :] + sigma[:, :, None, None] * self.gaussian_offsets
+            candidates = root[:, None, None, :2] + rotate_xy(local, yaw[:, None, None])
+            expected = (
+                self.deficiency(candidates, foot_yaw[:, :, None], cfg.support_height_tolerance)
+                * self.gaussian_weights
+            ).sum(-1)
+            airborne = expected * (levels >= cfg.guidance_min_level)[:, None]
+        rho = torch.where(contact, stance, airborne)
         # NaN audit 2026-11-19 20:20: the variance is a cfg value; 0.0 would give 0/0 = NaN exactly on the
         # perfectly-placed-foot sample (rho == 0) and poison the whole reward mean. Floor it.
         reward = torch.exp(-rho.sum(-1).square() / max(float(cfg.foothold_reward_variance), 1e-6))

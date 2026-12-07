@@ -67,12 +67,14 @@ class Mirror(nn.Module):
 
     def actor(self, x):
         rear = x[..., 147:]
+        rear_left, rear_right = rear.tensor_split(2, dim=-1)
         return torch.cat(
             (
                 self.proprio(x[..., :96]),
                 self.latent(x[..., 96:144]),
                 self.polar(x[..., 144:147]),
-                rear[..., swap_index(rear.shape[-1]).to(x.device)],
+                rear_right,
+                rear_left,
             ),
             -1,
         )

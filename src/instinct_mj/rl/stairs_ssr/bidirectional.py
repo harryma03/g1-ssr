@@ -326,7 +326,9 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         }
 
     def teacher_features(self, history, depth):
-        z, v, self.teacher_hidden, _ = self.teacher_perception(history, depth, self.teacher_hidden)
+        z, v, self.teacher_hidden, _ = self.teacher_perception(
+            history, depth, self.teacher_hidden, predict_logvar=False
+        )
         return self.teacher_actor.forward_original(torch.cat((history[:, -1], z, v), -1))
 
     def rollout_labels(self, obs, data, hidden):
@@ -589,7 +591,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                 ended = torch.zeros_like(success)
                 for _ in range(min(env.max_episode_length, round(7 / base.step_dt))):
                     hist, depth = self.alg.inputs(obs)
-                    z, v, h, _ = perception(hist, depth, h)
+                    z, v, h, _ = perception(hist, depth, h, predict_logvar=False)
                     action = actor.forward_original(torch.cat((hist[:, -1], z, v), -1))
                     obs, _, done, extra = env.step(action)
                     terminal = extra["ssr_terminal"]

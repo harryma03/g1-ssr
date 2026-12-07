@@ -287,11 +287,15 @@ class BidirectionalTests(unittest.TestCase):
             torch.testing.assert_close(actual, torch.stack(expected), rtol=1e-5, atol=1e-6)
 
     def test_rollout_released_before_next_collection(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
         def collect():
             if allocations:
                 self.assertIsNone(allocations[-1]())
             reward = torch.zeros(2, 2, 3)
             allocations.append(weakref.ref(reward))
+            runner.episode_logs = [(1, {"Episode_Reward/tracking/sum": 1.25})]
             return {
                 "reward": reward, "done": torch.zeros(2, 2, dtype=torch.bool),
                 "terminated": torch.zeros(2, 2, dtype=torch.bool),
@@ -308,11 +312,15 @@ class BidirectionalTests(unittest.TestCase):
         runner.targets = types.SimpleNamespace(seen=0)
         runner.log_dir = runner.writer = None
         runner.episode_logs = []
-        runner.train_cfg = {"log_interval": 4}
+        runner.train_cfg = {"log_interval": 1}
         terrain = types.SimpleNamespace(terrain_levels=torch.zeros(2))
         runner.base = types.SimpleNamespace(scene=types.SimpleNamespace(terrain=terrain))
         runner.base.unwrapped = runner.base
-        runner.learn(3)
+        output = StringIO()
+        with redirect_stdout(output):
+            runner.learn(3)
+        self.assertIn("task=0.0000 foothold=0.0000 style=0.0000", output.getvalue())
+        self.assertIn("episode_reward_sums tracking=1.25", output.getvalue())
         self.assertEqual(len(allocations), 3)
         self.assertIsNone(allocations[-1]())
 

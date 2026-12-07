@@ -17,8 +17,9 @@ class StairsSSREnv(InstinctRlEnv):
             raise ValueError("SSR task requires 29 G1 action joints")
 
     def ssr_state(self):
-        p = mdp.physical(self)
-        p.update(geometry(self).labels(p["root"], p["yaw"], p["sole"], p["foot_yaw"]))
+        p = mdp.physical(self, include_privileged=False)
+        labels = geometry(self).labels(p["root"], p["yaw"], p["sole"], p["foot_yaw"])
+        p.update(hb_valid=labels["hb_valid"], hf_valid=labels["hf_valid"])
         p["groups"] = mdp.terrain_disc_groups(self)   # 0 = flat, 1 = stairs (merged)
         p["levels"] = self.scene.terrain.terrain_levels
         return {k: v.detach().clone() for k, v in p.items()}
@@ -45,7 +46,7 @@ class StairsSSREnv(InstinctRlEnv):
         # These flags belong to manager buffers. Preserve both independently: a fall
         # on the last episode step can be a true termination AND a timeout.
         terminated, truncated = terminated.clone(), truncated.clone()
-        payload = mdp.physical(self)
+        payload = mdp.physical(self, include_privileged=False)
         # Only fields consumed after auto-reset need a snapshot. The next
         # observation already carries depth and AMP for the next transition.
         payload = {key: payload[key].detach().clone()

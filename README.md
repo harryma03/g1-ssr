@@ -59,6 +59,8 @@ C 的 512 条分层样本优先覆盖有可见后方标签的窗口。使用 `Pr
 
 双向日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。使用 `--mode resume --checkpoint /path/to/run/last.pt` 恢复，`--max-iterations` 表示累计目标。续训从新环境状态开始累积辅助窗口，沿用 checkpoint 的课程进度和序列配置。已有原版训练权重时，可用 `--mode pretrained --checkpoint /path/to/ssr.pt` 初始化。
 
+终端默认每轮打印 task、foothold、style reward 和 FPS。该轮结束的 episode 还会打印各 reward 项的累计值均值。可用 `--log-interval 10` 每 10 轮打印一次，或在启动命令末尾加 `2>&1 | tee ssr-train.log` 保存终端输出。
+
 ## 播放双向 SSR
 
 将下方路径换成双向训练输出的 `last.pt`。在图形桌面运行，可用手柄输入前进、停止和后退指令，地图窗口显示预测和仿真真值：

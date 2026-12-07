@@ -15,7 +15,7 @@ from instinct_mj.rl.stairs_ssr.algorithm import SSRAlgorithm, gae
 from instinct_mj.rl.stairs_ssr.camera import selected_pixels
 from instinct_mj.rl.stairs_ssr.config import SSRConfig
 from instinct_mj.rl.stairs_ssr.foothold import ContactTargets
-from instinct_mj.rl.stairs_ssr.mdp import amp_history_valid
+from instinct_mj.rl.stairs_ssr.mdp import _depth_camera_mismatch, amp_history_valid
 from instinct_mj.rl.stairs_ssr.networks import Perception
 from instinct_mj.rl.stairs_ssr.runner import DeploymentPolicy
 from instinct_mj.rl.stairs_ssr.symmetry import Mirror, swap_index
@@ -130,6 +130,31 @@ class SSRTests(unittest.TestCase):
         edge = TerrainGeometry(heights, -2.5, -2.5)
         rho = edge.deficiency(torch.zeros(1, 2, 2), fy)
         self.assertTrue(((rho > 0) & (rho < 1)).all())
+
+    def test_cold_start_skips_airborne_foothold_inference(self):
+        geometry = TerrainGeometry(np.zeros((201, 201), dtype=np.float32), -2.5, -2.5)
+        cfg = SSRConfig()
+
+        def model(state, action):
+            self.fail("Foothold inference ran before the label threshold")
+
+        reward, rho = geometry.guidance(
+            model, None, None, torch.zeros(1, 3), torch.zeros(1),
+            torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.2]]]), torch.zeros(1, 2),
+            torch.tensor([[False, True]]), torch.zeros(1), cfg.guidance_min_labels - 1, cfg,
+        )
+        torch.testing.assert_close(rho, torch.tensor([[0.0, 1.0]]))
+        torch.testing.assert_close(reward, torch.tensor([-1.0 / cfg.foothold_reward_variance]).exp())
+
+    def test_depth_zero_randomization_preserves_clamping_and_rng(self):
+        image = torch.tensor([[[[-0.1], [0.3], [1.1]]]])
+        with torch.random.fork_rng():
+            torch.manual_seed(29)
+            expected = [torch.rand(1, 1, 1, 1) for _ in range(4)][-1]
+            torch.manual_seed(29)
+            actual = _depth_camera_mismatch(image, SimpleNamespace(_ssr_dr_scale=0.0))
+            torch.testing.assert_close(actual, image.clamp(0, 1))
+            torch.testing.assert_close(torch.rand(1, 1, 1, 1), expected)
 
     def test_future_contact_confirmation_frame_and_reset(self):
         cfg = replace(

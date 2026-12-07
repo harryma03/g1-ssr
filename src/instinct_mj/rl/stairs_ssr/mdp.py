@@ -81,14 +81,14 @@ def _depth_camera_mismatch(image, env=None):
     # sub-pixel half-pixel shift below keeps the *kind* of mismatch without the magnitude.
     scale = 1.0 + (torch.rand(n, 1, 1, 1, device=image.device) * 2 - 1) * 0.03 * NOISE_SCALE * _dr
     bias = (torch.rand(n, 1, 1, 1, device=image.device) * 2 - 1) * (0.01 / 2.5) * NOISE_SCALE * _dr
+    keep = torch.rand(n, 1, 1, 1, device=image.device) < 0.5
+    if _dr == 0.0:
+        return image.clamp(0.0, 1.0)
     if _dr > 0.5:
         base = torch.roll(image, shifts=(1, 1), dims=(1, 2))
-        shifted = base if NOISE_SCALE >= 0.9 else (0.5 * image + 0.5 * base)   # quarter strength => ~0.5 px
-    else:
-        shifted = image
-    keep = (torch.rand(n, 1, 1, 1, device=image.device) < 0.5).float()
-    out = torch.clamp((image * keep + shifted * (1.0 - keep)) * scale + bias, 0.0, 1.0)
-    return out
+        shifted = base if NOISE_SCALE >= 0.9 else (0.5 * image + 0.5 * base)
+        image = torch.where(keep, image, shifted)
+    return (image * scale + bias).clamp(0.0, 1.0)
 
 
 def contact(env):
@@ -97,33 +97,34 @@ def contact(env):
     return torch.linalg.vector_norm(force[:, :, 0], dim=-1) > 1.0
 
 
-def physical(env):
+def physical(env, *, include_privileged=True):
     r = env.scene["robot"].data
     ids = body_ids(env, FEET)
-    hands = body_ids(env, HANDS)
     root = r.root_link_pos_w
-    quat = r.root_link_quat_w
-    q = quat[:, None, :].expand(-1, 2, -1)
     feet = r.body_link_pos_w[:, ids]
     fq = r.body_link_quat_w[:, ids]
-    offset = feet.new_tensor(geometry(env).sole_offset).expand_as(feet)
+    offset = geometry(env).sole_offset_tensor.to(feet).expand_as(feet)
     sole = feet + math_utils.quat_apply(fq, offset)
     foot_yaw = torch.atan2(
         2 * (fq[..., 0] * fq[..., 3] + fq[..., 1] * fq[..., 2]),
         1 - 2 * (fq[..., 2].square() + fq[..., 3].square()),
     )
-    return {
+    state = {
         "root": root,
         "yaw": r.heading_w,
         "sole": sole,
         "foot_yaw": foot_yaw,
         "contact": contact(env),
-        "feet_pos": math_utils.quat_apply_inverse(q, feet - root[:, None]),
-        "hands_pos": math_utils.quat_apply_inverse(
-            q, r.body_link_pos_w[:, hands] - root[:, None]
-        ),
-        "feet_vel": math_utils.quat_apply_inverse(q, r.body_link_lin_vel_w[:, ids]),
     }
+    if include_privileged:
+        q = r.root_link_quat_w[:, None, :].expand(-1, 2, -1)
+        hands = body_ids(env, HANDS)
+        state.update(
+            feet_pos=math_utils.quat_apply_inverse(q, feet - root[:, None]),
+            hands_pos=math_utils.quat_apply_inverse(q, r.body_link_pos_w[:, hands] - root[:, None]),
+            feet_vel=math_utils.quat_apply_inverse(q, r.body_link_lin_vel_w[:, ids]),
+        )
+    return state
 
 
 def privileged(env):

@@ -99,7 +99,7 @@ class SSRAlgorithm:
     @torch.no_grad()
     def encode(self, obs, hidden):
         history, depth = self.inputs(obs)
-        z, v, h, _ = self.perception(history, depth, hidden)
+        z, v, h, _ = self.perception(history, depth, hidden, predict_logvar=False)
         features = [history[:, -1], z, v]
         if hasattr(self.perception, "rear_head"):
             features.append(self.perception.rear_head(h))
@@ -131,7 +131,7 @@ class SSRAlgorithm:
 
     def update_ppo(self, batch):
         cfg = self.cfg
-        self._kl_accum = getattr(self, "_kl_accum", [])
+        kl_accum = []
         m = self.mirror
         adv, ret = gae(
             batch["reward"],
@@ -215,11 +215,14 @@ class SSRAlgorithm:
                     mirrored = ids >= n_original
                     obs_mb, state_mb, action_mb = x[indices], state[indices], a[indices]
                     mean_mb, std_mb = old_mean[indices], old_std[indices]
-                    obs_mb[mirrored] = m.actor(obs_mb[mirrored])
-                    state_mb[mirrored] = m.critic(state_mb[mirrored])
-                    action_mb[mirrored] = m.action(action_mb[mirrored])
-                    mean_mb[mirrored] = m.action(mean_mb[mirrored])
-                    std_mb[mirrored] = std_mb[mirrored][..., m.joint_index]
+                    # Fixed-shape selection avoids CUDA nonzero and host waits
+                    # for the variable number of mirrored rows in each batch.
+                    mirror_rows = mirrored[:, None]
+                    obs_mb = torch.where(mirror_rows, m.actor(obs_mb), obs_mb)
+                    state_mb = torch.where(mirror_rows, m.critic(state_mb), state_mb)
+                    action_mb = torch.where(mirror_rows, m.action(action_mb), action_mb)
+                    mean_mb = torch.where(mirror_rows, m.action(mean_mb), mean_mb)
+                    std_mb = torch.where(mirror_rows, std_mb[..., m.joint_index], std_mb)
                     dist = self.actor_critic.distribution(obs_mb)
                     logp = dist.log_prob(action_mb).sum(-1)
                     ratio = (logp - old_logp[indices]).exp()
@@ -245,7 +248,7 @@ class SSRAlgorithm:
                     loss = weight * (policy + cfg.value_coef * vloss - cfg.entropy_coef * entropy)
                     if has_teacher:
                         teacher_mb = teacher_mean[indices]
-                        teacher_mb[mirrored] = m.action(teacher_mb[mirrored])
+                        teacher_mb = torch.where(mirror_rows, m.action(teacher_mb), teacher_mb)
                         consistency = (dist.loc - teacher_mb).square().mean(-1)
                         loss = loss + cfg.teacher_coef * torch.where(
                             teacher_valid[ids], consistency, 0
@@ -283,7 +286,7 @@ class SSRAlgorithm:
                     continue
                 if self._commit_step("ppo", self.actor_critic):
                     grad_norms.append(self.last_gradient_norm)
-                self._kl_accum.append(float(kl_sum / kl_count.clamp_min(1)))
+                kl_accum.append(kl_sum / kl_count.clamp_min(1))
                 with torch.no_grad():
                     self.actor_critic.log_std.clamp_(
                         min=math.log(cfg.min_std), max=math.log(2.0)
@@ -297,9 +300,8 @@ class SSRAlgorithm:
         # Adaptive learning rate, applied ONCE per iteration on the mean minibatch KL. The previous
         # per-minibatch rule could multiply the rate by 1.05**20 ~ 2.65 inside one iteration
         # (failure analysis 2026-11-15 §8.1), which is not a stable schedule.
-        kl_accum = getattr(self, "_kl_accum", [])
         if kl_accum:
-            mean_kl = sum(kl_accum) / len(kl_accum)
+            mean_kl = sum(torch.stack(kl_accum).tolist()) / len(kl_accum)
             metrics["PPO/kl"] = mean_kl
             lr = self.optimizers["ppo"].param_groups[0]["lr"]
             if mean_kl > cfg.desired_kl * 2:
@@ -310,7 +312,6 @@ class SSRAlgorithm:
                 lr = min(cfg.learning_rate, lr * 1.02)
             for g in self.optimizers["ppo"].param_groups:
                 g["lr"] = lr * g.get("lr_scale", 1.0)
-            self._kl_accum = []
         metrics["PPO/mirrored_samples"] = n
         metrics["PPO/epochs"] = cfg.epochs
         metrics["PPO/minibatches"] = math.ceil(n / size)
@@ -533,6 +534,8 @@ class SSRAlgorithm:
             for ids in selected.split(4096):
                 disc.update_normalization(torch.cat((samples(fake, ids), samples(real, ids))), g)
             replay = disc.sample_replay(g, len(selected), max_samples=4096)
+            if replay is not None:
+                replay = disc.normalize(replay, g).detach()
             losses = []
             for ids in selected[
                 torch.randperm(len(selected), device=self.device)
@@ -540,7 +543,7 @@ class SSRAlgorithm:
                 # Bound memory independently of the rollout size.
                 ids = ids[:4096]
                 p_cur = disc.normalize(samples(fake, ids), g).detach()
-                p = p_cur if replay is None else torch.cat((p_cur, disc.normalize(replay, g).detach()))
+                p = p_cur if replay is None else torch.cat((p_cur, replay))
                 r = disc.normalize(samples(real, ids), g).detach().requires_grad_(True)
                 rp, fp = head(r), head(p)
                 grad = torch.autograd.grad(rp.sum(), r, create_graph=True)[0]

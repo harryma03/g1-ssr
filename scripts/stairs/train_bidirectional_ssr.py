@@ -32,6 +32,8 @@ def parse_args(argv=None):
     parser.add_argument("--auxiliary-env-batch", type=int)
     parser.add_argument("--device")
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--log-interval", type=int, default=1,
+                        help="print reward and throughput metrics every N PPO updates")
     parser.add_argument("--solver-iterations", type=int)
     parser.add_argument("--ls-iterations", type=int)
     parser.add_argument("--nconmax", type=int)
@@ -43,6 +45,8 @@ def parse_args(argv=None):
         parser.error("use at least 2 environments and 1 training iteration")
     if args.num_steps_per_env is not None and args.num_steps_per_env < 1:
         parser.error("--num-steps-per-env must be positive")
+    if args.log_interval < 1:
+        parser.error("--log-interval must be positive")
     if args.episode_length_s is not None and args.episode_length_s <= 0:
         parser.error("--episode-length-s must be positive")
     for name in ("solver_iterations", "ls_iterations", "nconmax", "njmax"):
@@ -94,6 +98,7 @@ def training_config(args, config_type, resume=None):
     if args.njmax is not None:
         cfg.env.sim.njmax = args.njmax
     agent.max_iterations = args.max_iterations
+    agent.log_interval = getattr(args, "log_interval", 1)
     if getattr(args, "seed", None) is not None:
         agent.seed = args.seed
     if args.num_steps_per_env is not None:

@@ -75,16 +75,16 @@ class Perception(nn.Module):
     def _encode(self, history, depth):
         return paired_concat(self.proprio(history.flatten(-2)), self.depth(depth))
 
-    def _predict(self, history, hidden):
+    def _predict(self, history, hidden, *, predict_logvar=True):
         fused = self.fusion(hidden)
         zf, zb, mu = self.foot_head(fused), self.base_head(fused), self.mean_head(fused)
-        logvar = self.logvar_head(fused).clamp(-8, 4)
+        logvar = self.logvar_head(fused).clamp(-8, 4) if predict_logvar else None
         velocity = self.estimator(history.flatten(-2))
         return torch.cat((zf, zb, mu), -1), velocity, logvar
 
-    def forward(self, history, depth, hidden):
+    def forward(self, history, depth, hidden, *, predict_logvar=True):
         h = self.gru(self._encode(history, depth), hidden)
-        z, velocity, logvar = self._predict(history, h)
+        z, velocity, logvar = self._predict(history, h, predict_logvar=predict_logvar)
         return z, velocity, h, logvar
 
     def forward_sequence(self, history, depth, hidden, reset_before):
