@@ -253,6 +253,39 @@ class BidirectionalTests(unittest.TestCase):
         self.assertEqual(cfg.agent.ssr.rear_map_coef, 1.5)
         self.assertEqual(cfg.env.episode_length_s, 30)
 
+    @unittest.skipUnless(importlib.util.find_spec("mjlab"), "requires mjlab task config")
+    def test_solver_defaults_are_local_to_bidirectional_training(self):
+        from instinct_mj.tasks.stairs.config.g1 import bidirectional_ssr_cfg, ssr_cfg
+
+        def settings(cfg):
+            sim = cfg.sim
+            return (sim.mujoco.iterations, sim.mujoco.ls_iterations, sim.nconmax, sim.njmax)
+
+        train = bidirectional_ssr_cfg.env_cfg()
+        self.assertEqual(settings(train), (20, 40, 64, 384))
+        self.assertIn("reset_limb_clearance", train.events)
+        self.assertEqual(settings(ssr_cfg.env_cfg()), (10, 20, 128, 700))
+        play = bidirectional_ssr_cfg.play_env_cfg()
+        self.assertEqual(settings(play), (10, 20, 128, 700))
+        self.assertNotIn("reset_limb_clearance", play.events)
+
+    def test_batched_prediction_matches_sequential_reset_semantics(self):
+        model = algorithm().perception.eval()
+        history = torch.randn(4, 2, 8, 96)
+        depth = torch.rand(4, 2, 1, 36, 36)
+        initial = torch.randn(2, 256)
+        reset = torch.tensor([[False, False], [False, True], [False, False], [True, False]])
+        with torch.no_grad():
+            batched = model.forward_sequence(history, depth, initial, reset)
+            hidden = initial
+            sequential = []
+            for hist, image, done in zip(history, depth, reset):
+                outputs = model(hist, image, hidden.masked_fill(done[:, None], 0))
+                hidden = outputs[2]
+                sequential.append(outputs)
+        for actual, expected in zip(batched, zip(*sequential)):
+            torch.testing.assert_close(actual, torch.stack(expected), rtol=1e-5, atol=1e-6)
+
     def test_rollout_released_before_next_collection(self):
         def collect():
             if allocations:

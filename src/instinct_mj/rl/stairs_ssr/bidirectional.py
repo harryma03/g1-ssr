@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict
+import time
 
 import torch
 
@@ -191,6 +192,22 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         }[mode]
         print(f"[SSR] {message} | stage={self.curriculum.stage} | iteration={self.current_learning_iteration}",
               flush=True)
+        sim = self.base.sim
+        opt = sim.wp_model.opt
+        data = sim.wp_data
+        print(f"[SSR solver] iterations={opt.iterations} ls_iterations={opt.ls_iterations} "
+              f"solver={opt.solver} nconmax={self.base.cfg.sim.nconmax} naconmax={data.naconmax} "
+              f"njmax={data.njmax} njmax_nnz={data.njmax_nnz} "
+              f"warn_overflow={opt.warn_overflow} cuda_graph={sim.use_cuda_graph}", flush=True)
+        self.solver_diagnostics = None
+        if self.train_cfg.get("solver_diagnostics"):
+            from .solver_diagnostics import SolverDiagnostics
+
+            self.solver_diagnostics = SolverDiagnostics(sim, self.device)
+            self.solver_diagnostics.startup()
+            sim.step = self.solver_diagnostics.step
+        self.phase_times = {}
+        self.phase_started = time.perf_counter()
         if self.cfg.auxiliary_env_batch != self.cfg.prediction_env_batch:
             print(f"[SSR] Prediction limits each TBPTT update to {self.cfg.prediction_env_batch} "
                   f"sequences (requested {self.cfg.auxiliary_env_batch})", flush=True)
@@ -199,9 +216,33 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         try:
             super().learn(max(0, num_learning_iterations - self.current_learning_iteration))
         finally:
+            if self.solver_diagnostics is not None:
+                sim.step = self.solver_diagnostics.original_step
             if self.eval_env is not None:
                 self.eval_env.close()
                 self.eval_env = None
+
+    def rollout_storage_device(self, key):
+        # Large rollouts otherwise compete with the live Warp graph workspace.
+        if self.env.num_envs * self.num_steps_per_env >= 262144 and key in (
+            "observation", "amp_policy", "amp_reference",
+        ):
+            return torch.device("cpu")
+        return super().rollout_storage_device(key)
+
+    def after_training_phase(self, phase):
+        super().after_training_phase(phase)
+        if self.solver_diagnostics is None:
+            return
+        if not self.profile_memory and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        now = time.perf_counter()
+        name = phase.rsplit(" ", 1)[-1]
+        if name == "before_rollout":
+            self.phase_times.clear()
+        else:
+            self.phase_times[name] = now - self.phase_started
+        self.phase_started = now
 
     def save_iteration(self, iteration):
         self.save(self.log_dir / "last.pt")
@@ -278,6 +319,13 @@ class BidirectionalSSRRunner(StairsSSRRunner):
     def after_update(self, batch, metrics):
         cfg = self.cfg
         manager = self.curriculum
+        if self.solver_diagnostics is not None:
+            metrics.update(self.solver_diagnostics.report())
+            metrics.update({f"Timing/{phase}_s": value for phase, value in self.phase_times.items()})
+            throughput = self.env.num_envs * self.num_steps_per_env / self.phase_times["rollout"]
+            metrics["Timing/rollout_env_steps_per_s"] = throughput
+            phases = " ".join(f"{phase}={value:.3f}s" for phase, value in self.phase_times.items())
+            print(f"[SSR timing] {phases} rollout_env_steps/s={throughput:.1f}", flush=True)
         done = batch["done"]
         finished = (batch["route_phase"] == FINISH) & ~batch["fall"]
         enough_out = batch["route_treads_out"] >= batch["route_steps"]

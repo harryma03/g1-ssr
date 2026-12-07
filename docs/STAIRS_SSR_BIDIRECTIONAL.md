@@ -37,7 +37,7 @@ rear map 为 19×11，重建损失权重为 2.0。启动脚本的 `--help` 列�
 在训练机独占 GPU 时，先从 1024 环境、128 步 rollout 和辅助批次 8 开始测量。连续完成三轮且显存有余量后，再分别提高环境数和 rollout 长度：
 
 ```bash
-INSTINCT_SSR_PROFILE_MEMORY=1 MUJOCO_GL=egl uv run --locked --python 3.11 \
+INSTINCT_SSR_PROFILE_MEMORY=1 PYTORCH_ALLOC_CONF=expandable_segments:True MUJOCO_GL=egl uv run --locked --python 3.11 \
   python scripts/stairs/train_bidirectional_ssr.py --mode scratch --device cuda:0 \
   --num-envs 1024 --num-steps-per-env 128 --auxiliary-env-batch 8 \
   --episode-length-s 30 --max-iterations 3
@@ -46,6 +46,23 @@ INSTINCT_SSR_PROFILE_MEMORY=1 MUJOCO_GL=egl uv run --locked --python 3.11 \
 `rollout_storage` 是 rollout 张量的实际字节数。`peak_allocated` 是对应阶段的 PyTorch 峰值，包含仍存活的 rollout 和仿真张量。`peak_reserved` 还包含 PyTorch 分配器缓存。`device_used` 是采样时整卡占用，包含 Warp 和其他进程。对比每轮 `released` 的 `allocated`，并用 `nvidia-smi` 单独观察训练进程的总显存。
 
 CUDA Graph 保持启用。默认单次 PPO 更新最多使用 8192 条样本，prediction 的每个 TBPTT 子批次最多使用 32 条环境序列；默认辅助批次仍是 8。整轮样本继续参与更新。若要测 4096 环境，先确认 4096×128 可以完成三轮，再测试 4096×256。后续验证环境、Teacher 和后退诊断会额外使用显存，因此建议保留余量。
+
+## 求解器诊断
+
+双向训练任务使用 Newton 求解器，默认 `iterations=20`、`ls_iterations=40`。原版 SSR 的 10/20 来自 Parkour 基础环境。双向训练分配 `nconmax=64`，4096 环境下 Warp 全局接触容量 `naconmax=262144`，并分配每环境 384 条约束。CUDA Graph 和 Warp overflow 告警保持启用。启动时打印实际生效的参数。
+
+```bash
+INSTINCT_SSR_PROFILE_MEMORY=1 PYTORCH_ALLOC_CONF=expandable_segments:True MUJOCO_GL=egl uv run --locked --python 3.11 \
+  python scripts/stairs/train_bidirectional_ssr.py --mode scratch --device cuda:0 \
+  --num-envs 4096 --num-steps-per-env 128 --auxiliary-env-batch 256 \
+  --episode-length-s 30 --max-iterations 3 --solver-diagnostics
+```
+
+`--solver-diagnostics` 统计每个物理子步的 solver/line-search 和容量标志。分母是环境数乘物理子步数。它还报告首次重置的最深接触对、最大穿透、接触力、关节驱动力矩和非有限值，以及采样、PPO、GRU prediction、落脚和 AMP 的分阶段耗时。对照实验可用 `--solver-iterations`、`--ls-iterations` 覆盖求解上限，用 `--nconmax`、`--njmax` 覆盖容量。诊断计数自身有开销，测正式吞吐时可省略该开关。
+
+达到 262144 条转换的大 rollout 将观测和 AMP 张量放到固定页主存，训练时分块传回 GPU。4096×128 时主存转存量约 3.1 GiB，样本数和 dtype 保持不变。辅助批次参数 256 沿用现有的 32 序列单次 TBPTT 上限。
+
+RTX 4090 的 Stage 0 三轮实测完成了 6291456 个环境物理子步，未观察到 solver、线搜索或容量上限命中。单环境约束数最高 223，全局接触数最高 110108，宽相位候选对最高 66666。每轮释放 rollout 后 PyTorch 已分配显存为 2963 MiB，整卡采样峰值为 17726 MiB。每轮用时 81.9～83.2 秒，其中采样 42.6～43.4 秒、PPO 5.8～5.9 秒、预测 32.3～32.8 秒。后续楼梯往返阶段仍需观察容量峰值。
 
 ## 课程与记忆
 

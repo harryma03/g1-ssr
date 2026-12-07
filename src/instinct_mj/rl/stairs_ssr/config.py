@@ -142,3 +142,4 @@ class G1BidirectionalSSRRunnerCfg(G1StairsSSRRunnerCfg):
     )
     ssr_checkpoint: str | None = None
     ssr_mode: str | None = None
+    solver_diagnostics: bool = False

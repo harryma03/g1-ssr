@@ -3,6 +3,7 @@
 from dataclasses import dataclass, fields, replace
 
 import numpy as np
+from mjlab.managers import EventTermCfg
 
 from instinct_mj.rl.stairs_ssr.command import (
     BidirectionalPoseVelocityCommand,
@@ -33,6 +34,21 @@ class UnevenStairsTerrainCfg(PerlinPyramidStairsTerrainCfg):
         return np.rint(sign * profile[treads] / cfg.vertical_scale).astype(np.int16)
 
 
+def reset_limb_clearance(env, env_ids):
+    """Avoid wrist–hip and knee–knee penetration caused by reset offsets."""
+    robot = env.scene["robot"]
+    joint_ids = [robot.joint_names.index(name) for name in (
+        "left_shoulder_roll_joint", "right_shoulder_roll_joint",
+        "left_hip_roll_joint", "right_hip_roll_joint",
+    )]
+    roll = robot.data.joint_pos[env_ids][:, joint_ids]
+    roll[:, 0].clamp_min_(0.25)
+    roll[:, 1].clamp_max_(-0.25)
+    roll[:, 2].clamp_min_(0.08)
+    roll[:, 3].clamp_max_(-0.08)
+    robot.write_joint_position_to_sim(roll, joint_ids=joint_ids, env_ids=env_ids)
+
+
 def agent_cfg():
     return G1BidirectionalSSRRunnerCfg()
 
@@ -47,6 +63,11 @@ def env_cfg(play=False):
         command.min_lin_x = 0.0
         command.ranges.lin_vel_x = (-0.35, 0.7)
     else:
+        cfg.sim.mujoco.iterations = 20
+        cfg.sim.mujoco.ls_iterations = 40
+        cfg.sim.nconmax = 64
+        cfg.sim.njmax = 384
+        cfg.events["reset_limb_clearance"] = EventTermCfg(func=reset_limb_clearance, mode="reset")
         command.class_type = BidirectionalPoseVelocityCommand
         cfg.curriculum["terrain_levels"].func = bidirectional_terrain_curriculum
         generator = cfg.scene.terrain.terrain_generator

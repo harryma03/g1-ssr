@@ -324,31 +324,49 @@ class SSRAlgorithm:
             sources.setdefault("hb", state[..., 119:299])
             sources.setdefault("hf", state[..., 299:399])
         env_batch = getattr(cfg, "prediction_env_batch", cfg.auxiliary_env_batch)
+        observations = batch["observation"]
         for _ in range(cfg.auxiliary_epochs):
             for ids in torch.randperm(n, device=self.device).split(env_batch):
                 h = batch["initial_hidden"][ids].detach()
+                observation_ids = ids.to(observations.device)
                 chunk = getattr(cfg, "tbptt_steps", t)
                 for start in range(0, t, chunk):
                     stop = min(start + chunk, t)
-                    zs = []
-                    vs = []
-                    lvs = []
-                    rear_maps = []
-                    teacher_actions = []
-                    for k in range(start, stop):
-                        if k:
-                            h = h.masked_fill(batch["done"][k - 1, ids, None], 0)
-                        hist, depth = self.inputs(batch["observation"][k, ids].float())
-                        z, v, h, lv = self.perception(hist, depth, h)
-                        zs.append(z)
-                        vs.append(v)
-                        lvs.append(lv)
-                        if "rear" in batch:
-                            rear_maps.append(self.perception.rear_decoder(self.perception.rear_head(h)))
-                        if has_teacher:
-                            teacher_actions.append(self.actor_critic.forward_original(
-                                torch.cat((hist[:, -1], z, v), -1)
+                    window = observations[start:stop, observation_ids].to(self.device)
+                    rear_maps = None
+                    teacher_actions = None
+                    if "rear" in batch:
+                        steps, count = window.shape[:2]
+                        hist, depth = self.inputs(window.flatten(0, 1).float())
+                        hist = hist.unflatten(0, (steps, count))
+                        depth = depth.unflatten(0, (steps, count))
+                        if start:
+                            reset_before = batch["done"][start - 1:stop - 1, ids]
+                        else:
+                            reset_before = torch.cat((
+                                batch["done"].new_zeros((1, count)),
+                                batch["done"][:stop - 1, ids],
                             ))
+                        zs, vs, states, lvs = self.perception.forward_sequence(
+                            hist, depth, h, reset_before
+                        )
+                        h = states[-1]
+                        rear_maps = self.perception.rear_decoder(self.perception.rear_head(states))
+                        if has_teacher:
+                            teacher_actions = self.actor_critic.forward_original(
+                                torch.cat((hist[:, :, -1], zs, vs), -1).flatten(0, 1)
+                            ).unflatten(0, (steps, count))
+                    else:
+                        zs, vs, lvs = [], [], []
+                        for k in range(start, stop):
+                            if k:
+                                h = h.masked_fill(batch["done"][k - 1, ids, None], 0)
+                            hist, depth = self.inputs(window[k - start].float())
+                            z, v, h, lv = self.perception(hist, depth, h)
+                            zs.append(z)
+                            vs.append(v)
+                            lvs.append(lv)
+                        zs, vs, lvs = torch.stack(zs), torch.stack(vs), torch.stack(lvs)
                     target = {
                         key: sources[key][start:stop, ids]
                         for key in (
@@ -362,12 +380,11 @@ class SSRAlgorithm:
                         )
                     }
                     loss, parts = self.perception.prediction_loss(
-                        torch.stack(zs), torch.stack(lvs), torch.stack(vs), target, cfg
+                        zs, lvs, vs, target, cfg
                     )
-                    if rear_maps:
+                    if rear_maps is not None:
                         extra_loss, extra_parts = memory_loss(
-                            torch.stack(rear_maps),
-                            torch.stack(teacher_actions) if has_teacher else None,
+                            rear_maps, teacher_actions,
                             batch, ids, cfg,
                             slice(start, stop),
                         )
@@ -376,7 +393,7 @@ class SSRAlgorithm:
                     # Consistency differentiates through the original actor into perception.
                     # Only the prediction optimizer owns and updates the perception parameters.
                     self._step(loss, "prediction", self.perception)
-                    if teacher_actions:
+                    if teacher_actions is not None:
                         self.optimizers["ppo"].zero_grad(set_to_none=True)
                     h = h.detach()
                     stats.append({k: v.detach().item() for k, v in parts.items()})
@@ -404,6 +421,10 @@ class SSRAlgorithm:
         fake = batch["amp_policy"].flatten(0, 1)
         real = batch["amp_reference"].flatten(0, 1)
         groups = batch["groups"].flatten()
+
+        def samples(data, ids):
+            return data[ids.to(data.device)].to(self.device)
+
         valid = batch.get(
             "amp_valid", torch.ones_like(batch["groups"], dtype=torch.bool)
         ).flatten()
@@ -416,7 +437,7 @@ class SSRAlgorithm:
                 disc.replay_ptr.add_(len(indices) - disc.replay_size).remainder_(disc.replay_size)
                 indices = indices[-disc.replay_size:]
             for ids in indices.split(4096):
-                disc.push_replay(fake[ids], groups[ids])
+                disc.push_replay(samples(fake, ids), groups[ids])
             metrics["AMP/replay_fraction"] = float(
                 disc.replay_mask.float().mean().item()
             )
@@ -427,7 +448,7 @@ class SSRAlgorithm:
             # Normalize over real + current fake only (the replay is already normalized data's source,
             # so mixing it into the running statistics would double count stale batches).
             for ids in selected.split(4096):
-                disc.update_normalization(torch.cat((fake[ids], real[ids])), g)
+                disc.update_normalization(torch.cat((samples(fake, ids), samples(real, ids))), g)
             replay = disc.sample_replay(g, len(selected), max_samples=4096)
             losses = []
             for ids in selected[
@@ -435,9 +456,9 @@ class SSRAlgorithm:
             ].split(max(1, math.ceil(len(selected) / self.cfg.mini_batches))):
                 # Bound memory independently of the rollout size.
                 ids = ids[:4096]
-                p_cur = disc.normalize(fake[ids], g).detach()
+                p_cur = disc.normalize(samples(fake, ids), g).detach()
                 p = p_cur if replay is None else torch.cat((p_cur, disc.normalize(replay, g).detach()))
-                r = disc.normalize(real[ids], g).detach().requires_grad_(True)
+                r = disc.normalize(samples(real, ids), g).detach().requires_grad_(True)
                 rp, fp = head(r), head(p)
                 grad = torch.autograd.grad(rp.sum(), r, create_graph=True)[0]
                 loss = (
@@ -460,6 +481,8 @@ class SSRAlgorithm:
                 value.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
             else:
                 batch[key] = torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+        if memory_snapshot is not None:
+            memory_snapshot("sanitize")
         # No optimizer steps happen inside collection. PPO sees the exact stored actor inputs.
         metrics = {}
         for phase, update, argument in (

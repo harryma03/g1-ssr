@@ -72,15 +72,32 @@ class Perception(nn.Module):
             output_sign=mirror.proprio_sign,
         )
 
-    def forward(self, history, depth, hidden):
-        p = self.proprio(history.flatten(-2))
-        d = self.depth(depth)
-        h = self.gru(paired_concat(p, d), hidden)
-        fused = self.fusion(h)
+    def _encode(self, history, depth):
+        return paired_concat(self.proprio(history.flatten(-2)), self.depth(depth))
+
+    def _predict(self, history, hidden):
+        fused = self.fusion(hidden)
         zf, zb, mu = self.foot_head(fused), self.base_head(fused), self.mean_head(fused)
         logvar = self.logvar_head(fused).clamp(-8, 4)
-        vel = self.estimator(history.flatten(-2))
-        return torch.cat((zf, zb, mu), -1), vel, h, logvar
+        velocity = self.estimator(history.flatten(-2))
+        return torch.cat((zf, zb, mu), -1), velocity, logvar
+
+    def forward(self, history, depth, hidden):
+        h = self.gru(self._encode(history, depth), hidden)
+        z, velocity, logvar = self._predict(history, h)
+        return z, velocity, h, logvar
+
+    def forward_sequence(self, history, depth, hidden, reset_before):
+        """Batch feed-forward layers over a TBPTT window, preserving GRU order."""
+        t, n = history.shape[:2]
+        features = self._encode(history.flatten(0, 1), depth.flatten(0, 1)).unflatten(0, (t, n))
+        states = []
+        for inputs, reset in zip(features.unbind(), reset_before.unbind()):
+            hidden = self.gru(inputs, hidden.masked_fill(reset[:, None], 0))
+            states.append(hidden)
+        states = torch.stack(states)
+        z, velocity, logvar = self._predict(history, states)
+        return z, velocity, states, logvar
 
     def prediction_loss(self, latent, logvar, velocity, target, cfg):
         zf, zb, mu = latent.split(16, -1)

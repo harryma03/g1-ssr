@@ -96,6 +96,9 @@ class StairsSSRRunner:
         self.memory_peak_reserved = 0
         self.memory_snapshot("runner_init")
 
+    def after_training_phase(self, phase):
+        self.memory_snapshot(phase)
+
     def memory_snapshot(self, phase):
         if not self.profile_memory:
             return
@@ -224,6 +227,9 @@ class StairsSSRRunner:
     def complete_rollout_labels(self, labels, terminal, done, style_reward):
         pass
 
+    def rollout_storage_device(self, key):
+        return self.device
+
     @torch.no_grad()
     def collect(self):
         self.episode_logs = []
@@ -237,20 +243,36 @@ class StairsSSRRunner:
         critic = self._observations["critic"]
         start = self.hidden.detach().clone()
         batch = {}
+        offloaded = set()
         self.alg.models.eval()
         for step in range(self.num_steps_per_env):
-            obs, critic, record = self.rollout_step(obs, critic)
+            try:
+                obs, critic, record = self.rollout_step(obs, critic)
+            except RuntimeError as exc:
+                if self.profile_memory:
+                    exc.add_note(f"SSR rollout failed at step {step + 1}/{self.num_steps_per_env}")
+                raise
             for key, value in record.items():
                 if key in ("hb", "hf", "velocity"):
                     # These are exact slices of the already stored critic state.
                     continue
                 if step == 0:
-                    batch[key] = value.new_empty((self.num_steps_per_env, *value.shape))
-                batch[key][step].copy_(value)
+                    device = self.rollout_storage_device(key)
+                    if device.type == "cpu" and value.is_cuda:
+                        offloaded.add(key)
+                    batch[key] = torch.empty(
+                        (self.num_steps_per_env, *value.shape), dtype=value.dtype,
+                        device=device, pin_memory=key in offloaded,
+                    )
+                batch[key][step].copy_(value, non_blocking=key in offloaded)
+        if offloaded:
+            torch.cuda.current_stream(self.device).synchronize()
         batch["initial_hidden"] = start
         if self.profile_memory:
             nbytes = sum(value.nbytes for value in batch.values())
-            print(f"[SSR memory] rollout_storage={nbytes / (1024 ** 2):.1f} MiB", flush=True)
+            host = sum(batch[key].nbytes for key in offloaded)
+            print(f"[SSR memory] rollout_storage={nbytes / (1024 ** 2):.1f} MiB "
+                  f"host_offload={host / (1024 ** 2):.1f} MiB", flush=True)
         return batch
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
@@ -275,11 +297,11 @@ class StairsSSRRunner:
                 # STYLE_WARMUP iterations so a re-initialised discriminator cannot rewrite the gait.
                 warm = float(os.environ.get("INSTINCT_SSR_STYLE_WARMUP", "800"))
                 self.alg.style_scale = min(1.0, elapsed / max(warm, 1.0)) if warm > 0 else 1.0
-                self.memory_snapshot(f"iter={elapsed} before_rollout")
+                self.after_training_phase(f"iter={elapsed} before_rollout")
                 batch = self.collect()
-                self.memory_snapshot(f"iter={elapsed} rollout")
+                self.after_training_phase(f"iter={elapsed} rollout")
                 self.alg.models.train()
-                metrics = self.alg.update(batch, self.targets, self.memory_snapshot)
+                metrics = self.alg.update(batch, self.targets, self.after_training_phase)
                 self.current_learning_iteration = iteration + 1
                 self.after_update(batch, metrics)
                 for k, name in enumerate(("task", "foothold", "style")):

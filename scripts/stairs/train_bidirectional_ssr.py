@@ -26,6 +26,12 @@ def parse_args(argv=None):
     parser.add_argument("--rear-map-coef", type=float)
     parser.add_argument("--auxiliary-env-batch", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--solver-iterations", type=int)
+    parser.add_argument("--ls-iterations", type=int)
+    parser.add_argument("--nconmax", type=int)
+    parser.add_argument("--njmax", type=int)
+    parser.add_argument("--solver-diagnostics", action="store_true",
+                        help="measure physics limits, startup contacts, time and memory")
     args = parser.parse_args(argv)
     if (args.num_envs is not None and args.num_envs < 2) or args.max_iterations < 1:
         parser.error("use at least 2 environments and 1 training iteration")
@@ -33,6 +39,10 @@ def parse_args(argv=None):
         parser.error("--num-steps-per-env must be positive")
     if args.episode_length_s is not None and args.episode_length_s <= 0:
         parser.error("--episode-length-s must be positive")
+    for name in ("solver_iterations", "ls_iterations", "nconmax", "njmax"):
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.checkpoint is None:
         if args.mode in ("pretrained", "resume"):
             parser.error(f"--mode {args.mode} requires --checkpoint")
@@ -58,6 +68,15 @@ def training_config(args, config_type, resume=None):
         cfg.env.episode_length_s = resume.get("episode_length_s", cfg.env.episode_length_s)
     agent.ssr_checkpoint = str(args.checkpoint) if args.checkpoint else None
     agent.ssr_mode = args.mode
+    agent.solver_diagnostics = args.solver_diagnostics
+    if args.solver_iterations is not None:
+        cfg.env.sim.mujoco.iterations = args.solver_iterations
+    if args.ls_iterations is not None:
+        cfg.env.sim.mujoco.ls_iterations = args.ls_iterations
+    if args.nconmax is not None:
+        cfg.env.sim.nconmax = args.nconmax
+    if args.njmax is not None:
+        cfg.env.sim.njmax = args.njmax
     agent.max_iterations = args.max_iterations
     if args.num_steps_per_env is not None:
         agent.num_steps_per_env = args.num_steps_per_env
