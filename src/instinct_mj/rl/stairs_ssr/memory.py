@@ -69,7 +69,7 @@ def memory_loss(prediction, student, batch, ids, cfg, steps=slice(None)):
     }
 
 
-def edge_totals(prediction, target, mask, shape):
+def edge_totals(prediction, target, mask, shape, *, per_sample=False):
     """Symmetric nearest-edge error in longitudinal slices, with missed-edge penalty."""
     def edges(values):
         dz = values.unflatten(-1, shape).diff(dim=-2)
@@ -81,13 +81,20 @@ def edge_totals(prediction, target, mask, shape):
     valid = valid[..., 1:, :] & valid[..., :-1, :]
     actual, predicted = actual & valid, predicted & valid
     n = shape[0] - 1
-    ix = torch.arange(n, device=target.device, dtype=target.dtype)
-    distance = (ix[:, None] - ix).abs() * (1.8 / n)
-    matches = (
-        actual[..., :, None, :] & predicted[..., None, :, :]
-        & (actual_sign[..., :, None, :] == predicted_sign[..., None, :, :])
-    )
-    distances = torch.where(matches, distance[..., None], 1.8)
-    error = torch.where(actual, distances.amin(dim=-2), 0).sum()
-    error += torch.where(predicted, distances.amin(dim=-3), 0).sum()
-    return error, actual.sum() + predicted.sum()
+    indices = torch.arange(n, device=target.device)[:, None]
+
+    def nearest(edges):
+        left = torch.where(edges, indices, -n).cummax(-2).values
+        right = torch.where(edges, indices, 2 * n).flip(-2).cummin(-2).values.flip(-2)
+        return torch.minimum(indices - left, right - indices).clamp_max(n)
+
+    def directed(source, source_sign, destination, destination_sign):
+        positive = nearest(destination & (destination_sign > 0))
+        negative = nearest(destination & (destination_sign < 0))
+        distance = torch.where(source_sign > 0, positive, negative) * (1.8 / n)
+        return torch.where(source, distance, 0).sum((-1, -2))
+
+    error = directed(actual, actual_sign, predicted, predicted_sign)
+    error += directed(predicted, predicted_sign, actual, actual_sign)
+    count = actual.sum((-1, -2)) + predicted.sum((-1, -2))
+    return (error, count) if per_sample else (error.sum(), count.sum())

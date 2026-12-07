@@ -45,6 +45,7 @@ class TerrainGeometry:
             indexing="ij",
         )
         self.foot_offsets = torch.stack((x, y), -1).reshape(-1, 2)
+        self._rear_offsets = {}
         # 3x3 Gauss-Hermite quadrature for N(0,I), normalized product weights.
         q = torch.tensor([-(3**0.5), 0.0, 3**0.5], device=device)
         w = torch.tensor([1 / 6, 2 / 3, 1 / 6], device=device)
@@ -82,12 +83,15 @@ class TerrainGeometry:
         return self.sample(xy)
 
     def rear_offsets(self, shape):
-        x, y = torch.meshgrid(
-            torch.linspace(-1.8, 0, shape[0], device=self.heights.device),
-            torch.linspace(-0.5, 0.5, shape[1], device=self.heights.device),
-            indexing="ij",
-        )
-        return torch.stack((x, y), -1).flatten(0, 1)
+        shape = tuple(shape)
+        if shape not in self._rear_offsets:
+            x, y = torch.meshgrid(
+                torch.linspace(-1.8, 0, shape[0], device=self.heights.device),
+                torch.linspace(-0.5, 0.5, shape[1], device=self.heights.device),
+                indexing="ij",
+            )
+            self._rear_offsets[shape] = torch.stack((x, y), -1).flatten(0, 1)
+        return self._rear_offsets[shape]
 
     def rear_labels(self, root, yaw, shape):
         offsets = self.rear_offsets(shape)

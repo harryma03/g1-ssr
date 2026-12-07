@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from .memory import masked_mean, memory_loss
+from .memory import memory_loss
 from .networks import ActorCritic, FootholdModel, MultiDiscriminator, Perception
 from .symmetry import Mirror
 
@@ -105,34 +105,29 @@ class SSRAlgorithm:
             features.append(self.perception.rear_head(h))
         return torch.cat(features, -1), h
 
+    def _skip_step(self, key):
+        self.skipped = getattr(self, "skipped", {})
+        self.skipped[key] = self.skipped.get(key, 0) + 1
+        self.optimizers[key].zero_grad(set_to_none=True)
+        return False
+
+    def _commit_step(self, key, module):
+        norm = nn.utils.clip_grad_norm_(module.parameters(), self.cfg.max_grad_norm)
+        if not torch.isfinite(norm):
+            return self._skip_step(key)
+        self.optimizers[key].step()
+        self.last_gradient_norm = norm.detach()
+        return True
+
     def _step(self, loss, key, module):
-        # A single non-finite minibatch used to kill the whole run (observed twice: v19 at ~2470 and
-        # v21 at ~1035, both "Non-finite prediction loss"). One poisoned sample is not a reason to lose
-        # hours of training: skip the update, count it, and let the caller report the rate. If the rate
-        # climbs, the caller still sees ``Train/skipped_*`` and can investigate.
         if not torch.isfinite(loss):
-            self.skipped = getattr(self, "skipped", {})
-            self.skipped[key] = self.skipped.get(key, 0) + 1
-            self.optimizers[key].zero_grad(set_to_none=True)
-            return False
-        opt = self.optimizers[key]
-        opt.zero_grad(set_to_none=True)
+            return self._skip_step(key)
+        self.optimizers[key].zero_grad(set_to_none=True)
         try:
             loss.backward()
-            nn.utils.clip_grad_norm_(module.parameters(), self.cfg.max_grad_norm)
-            for p_ in module.parameters():
-                if p_.grad is not None and not torch.isfinite(p_.grad).all():
-                    opt.zero_grad(set_to_none=True)
-                    self.skipped = getattr(self, "skipped", {})
-                    self.skipped[key] = self.skipped.get(key, 0) + 1
-                    return False
-            opt.step()
+            return self._commit_step(key, module)
         except FloatingPointError:
-            self.optimizers[key].zero_grad(set_to_none=True)
-            self.skipped = getattr(self, "skipped", {})
-            self.skipped[key] = self.skipped.get(key, 0) + 1
-            return False
-        return True
+            return self._skip_step(key)
 
     def update_ppo(self, batch):
         cfg = self.cfg
@@ -202,90 +197,101 @@ class SSRAlgorithm:
         old_std = flatten(batch["std"])
         metrics = {}
         n = 2 * n_original
-        size = math.ceil(n / cfg.mini_batches)
-        size = min(size, getattr(cfg, "ppo_max_samples", size))
+        minibatches = getattr(self, "ppo_minibatches", cfg.mini_batches)
+        size = math.ceil(n / minibatches)
+        micro_size = min(size, getattr(cfg, "ppo_max_samples", size))
+        optimizer = self.optimizers["ppo"]
+        grad_norms = []
         stats = []
         backward_losses = []
         for _ in range(cfg.epochs):
-            for ids in torch.randperm(n, device=self.device).split(size):
-                indices = ids.remainder(n_original)
-                mirrored = ids >= n_original
-                obs_mb, state_mb, action_mb = x[indices], state[indices], a[indices]
-                mean_mb, std_mb = old_mean[indices], old_std[indices]
-                obs_mb[mirrored] = m.actor(obs_mb[mirrored])
-                state_mb[mirrored] = m.critic(state_mb[mirrored])
-                action_mb[mirrored] = m.action(action_mb[mirrored])
-                mean_mb[mirrored] = m.action(mean_mb[mirrored])
-                std_mb[mirrored] = std_mb[mirrored][..., m.joint_index]
-                dist = self.actor_critic.distribution(obs_mb)
-                logp = dist.log_prob(action_mb).sum(-1)
-                ratio = (logp - old_logp[indices]).exp()
-                surrogate = -torch.minimum(
-                    ratio * weighted[ids],
-                    ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * weighted[ids],
-                )
-                policy = surrogate.mean()
-                value = self.actor_critic.value(state_mb)
-                vclip = values[ids] + (value - values[ids]).clamp(-cfg.clip, cfg.clip)
-                value_error = torch.maximum(
-                    (value - returns[ids]).square(), (vclip - returns[ids]).square()
-                )
-                if style_mask is not None:
-                    mask = torch.stack((torch.ones_like(style_mask[ids]),
-                                        torch.ones_like(style_mask[ids]), style_mask[ids]), -1)
-                    value_error = value_error * mask
-                    backward = obs_mb[:, 6] < 0
-                    backward_losses.append((surrogate.detach() * backward).sum())
-                vloss = value_error.mean()
-                entropy = dist.entropy().sum(-1).mean()
-                loss = policy + cfg.value_coef * vloss - cfg.entropy_coef * entropy
-                if has_teacher:
-                    teacher_mb = teacher_mean[indices]
-                    teacher_mb[mirrored] = m.action(teacher_mb[mirrored])
-                    consistency = (dist.loc - teacher_mb).square().mean(-1)
-                    loss = loss + cfg.teacher_coef * masked_mean(consistency, teacher_valid[ids])
-                with torch.no_grad():
-                    kl_per_sample = (
-                        torch.log(dist.scale / std_mb)
-                        + (std_mb.square() + (mean_mb - dist.loc).square())
-                        / (2 * dist.scale.square())
-                        - 0.5
-                    ).sum(-1)
-                    # Mirrored behavior is a pushforward, not the old policy evaluated
-                    # at the mirrored state. Its initial asymmetry must not collapse
-                    # the learning rate before a single PPO update has occurred.
-                    original = ~mirrored
-                    kl = (
-                        kl_per_sample[original].mean()
-                        if original.any()
-                        else kl_per_sample.new_zeros(())
+            for minibatch in torch.randperm(n, device=self.device).split(size):
+                optimizer.zero_grad(set_to_none=True)
+                kl_sum, kl_count = x.new_zeros(()), x.new_zeros(())
+                teacher_count = teacher_valid[minibatch].sum().clamp_min(1) if has_teacher else 1
+                failed = False
+                for ids in minibatch.split(micro_size):
+                    indices = ids.remainder(n_original)
+                    mirrored = ids >= n_original
+                    obs_mb, state_mb, action_mb = x[indices], state[indices], a[indices]
+                    mean_mb, std_mb = old_mean[indices], old_std[indices]
+                    obs_mb[mirrored] = m.actor(obs_mb[mirrored])
+                    state_mb[mirrored] = m.critic(state_mb[mirrored])
+                    action_mb[mirrored] = m.action(action_mb[mirrored])
+                    mean_mb[mirrored] = m.action(mean_mb[mirrored])
+                    std_mb[mirrored] = std_mb[mirrored][..., m.joint_index]
+                    dist = self.actor_critic.distribution(obs_mb)
+                    logp = dist.log_prob(action_mb).sum(-1)
+                    ratio = (logp - old_logp[indices]).exp()
+                    surrogate = -torch.minimum(
+                        ratio * weighted[ids],
+                        ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * weighted[ids],
                     )
-                    augmented_kl = kl_per_sample.mean()
-                    # 2026-11-15 failure analysis §8.1: adapting the rate inside the minibatch loop let
-                    # five epochs x four minibatches multiply it by up to 1.05**20 ~ 2.65 per
-                    # iteration. Record the KL here and adjust once per iteration in `finish_kl`.
-                    self._kl_accum.append(float(kl))
-                self._step(loss, "ppo", self.actor_critic)
+                    policy = surrogate.mean()
+                    value = self.actor_critic.value(state_mb)
+                    vclip = values[ids] + (value - values[ids]).clamp(-cfg.clip, cfg.clip)
+                    value_error = torch.maximum(
+                        (value - returns[ids]).square(), (vclip - returns[ids]).square()
+                    )
+                    if style_mask is not None:
+                        mask = torch.stack((torch.ones_like(style_mask[ids]),
+                                            torch.ones_like(style_mask[ids]), style_mask[ids]), -1)
+                        value_error = value_error * mask
+                        backward = obs_mb[:, 6] < 0
+                        backward_losses.append((surrogate.detach() * backward).sum())
+                    vloss = value_error.mean()
+                    entropy = dist.entropy().sum(-1).mean()
+                    weight = len(ids) / len(minibatch)
+                    loss = weight * (policy + cfg.value_coef * vloss - cfg.entropy_coef * entropy)
+                    if has_teacher:
+                        teacher_mb = teacher_mean[indices]
+                        teacher_mb[mirrored] = m.action(teacher_mb[mirrored])
+                        consistency = (dist.loc - teacher_mb).square().mean(-1)
+                        loss = loss + cfg.teacher_coef * torch.where(
+                            teacher_valid[ids], consistency, 0
+                        ).sum() / teacher_count
+                    with torch.no_grad():
+                        kl_per_sample = (
+                            torch.log(dist.scale / std_mb)
+                            + (std_mb.square() + (mean_mb - dist.loc).square())
+                            / (2 * dist.scale.square())
+                            - 0.5
+                        ).sum(-1)
+                        # Mirrored behavior is a pushforward, not the old policy evaluated
+                        # at the mirrored state. Its initial asymmetry must not collapse
+                        # the learning rate before a single PPO update has occurred.
+                        kl_sum += torch.where(~mirrored, kl_per_sample, 0).sum()
+                        kl_count += (~mirrored).sum()
+                        augmented_kl = kl_per_sample.mean()
+                    if not torch.isfinite(loss):
+                        failed = True
+                        break
+                    loss.backward()
+                    stats.append(weight *
+                        torch.stack(
+                            (
+                                policy.detach(),
+                                vloss.detach(),
+                                entropy.detach(),
+                                ((ratio - 1).abs() > cfg.clip).float().mean().detach(),
+                                augmented_kl.detach(),
+                            )
+                        )
+                    )
+                if failed:
+                    self._skip_step("ppo")
+                    continue
+                if self._commit_step("ppo", self.actor_critic):
+                    grad_norms.append(self.last_gradient_norm)
+                self._kl_accum.append(float(kl_sum / kl_count.clamp_min(1)))
                 with torch.no_grad():
                     self.actor_critic.log_std.clamp_(
                         min=math.log(cfg.min_std), max=math.log(2.0)
                     )
-                stats.append(
-                    torch.stack(
-                        (
-                            policy.detach(),
-                            vloss.detach(),
-                            entropy.detach(),
-                            kl.detach(),
-                            ((ratio - 1).abs() > cfg.clip).float().mean().detach(),
-                            augmented_kl.detach(),
-                        )
-                    )
-                )
         if stats:
             for key, value in zip(
-                ("policy", "value", "entropy", "kl", "clip_fraction", "augmented_kl"),
-                torch.stack(stats).mean(0),
+                ("policy", "value", "entropy", "clip_fraction", "augmented_kl"),
+                torch.stack(stats).sum(0) / max(1, cfg.epochs * math.ceil(n / size)),
             ):
                 metrics["PPO/" + key] = value.item()
         # Adaptive learning rate, applied ONCE per iteration on the mean minibatch KL. The previous
@@ -294,6 +300,7 @@ class SSRAlgorithm:
         kl_accum = getattr(self, "_kl_accum", [])
         if kl_accum:
             mean_kl = sum(kl_accum) / len(kl_accum)
+            metrics["PPO/kl"] = mean_kl
             lr = self.optimizers["ppo"].param_groups[0]["lr"]
             if mean_kl > cfg.desired_kl * 2:
                 lr = max(1e-5, lr / 1.5)
@@ -304,11 +311,24 @@ class SSRAlgorithm:
             for g in self.optimizers["ppo"].param_groups:
                 g["lr"] = lr * g.get("lr_scale", 1.0)
             self._kl_accum = []
+        metrics["PPO/mirrored_samples"] = n
+        metrics["PPO/epochs"] = cfg.epochs
+        metrics["PPO/minibatches"] = math.ceil(n / size)
+        metrics["PPO/minibatch_samples"] = size
+        metrics["PPO/microbatch_samples"] = micro_size
+        metrics["PPO/optimizer_steps"] = len(grad_norms)
+        if grad_norms:
+            metrics["PPO/gradient_norm"] = torch.stack(grad_norms).mean().item()
+        metrics["PPO/action_std"] = self.actor_critic.log_std.detach().exp().mean().item()
         metrics["PPO/lr"] = self.optimizers["ppo"].param_groups[0]["lr"]
         if backward_losses:
             count = 2 * cfg.epochs * (x[:, 6] < 0).sum().clamp_min(1)
             metrics["Loss/backward_policy"] = (torch.stack(backward_losses).sum() / count).item()
         return metrics
+
+    def rear_prediction_loss(self, states, teacher_actions, batch, ids, steps):
+        rear_maps = self.perception.rear_decoder(self.perception.rear_head(states))
+        return memory_loss(rear_maps, teacher_actions, batch, ids, self.cfg, steps)
 
     def update_prediction(self, batch):
         cfg = self.cfg
@@ -323,17 +343,40 @@ class SSRAlgorithm:
             sources.setdefault("velocity", state[..., 96:99])
             sources.setdefault("hb", state[..., 119:299])
             sources.setdefault("hf", state[..., 299:399])
-        env_batch = getattr(cfg, "prediction_env_batch", cfg.auxiliary_env_batch)
+        env_batch = getattr(self, "memory_micro_batch", getattr(cfg, "prediction_env_batch", cfg.auxiliary_env_batch))
+        burn_in = batch.get("burn_in", 0)
         observations = batch["observation"]
+        sequences = cnn_calls = gru_calls = updates = 0
+        gru_norms = []
+        rear_supervision = torch.zeros(2, dtype=torch.long, device=self.device)
+        rear_grad = None
+        profile_gradients = getattr(self, "profile_gradients", False)
         for _ in range(cfg.auxiliary_epochs):
             for ids in torch.randperm(n, device=self.device).split(env_batch):
+                sequences += len(ids)
                 h = batch["initial_hidden"][ids].detach()
                 observation_ids = ids.to(observations.device)
                 chunk = getattr(cfg, "tbptt_steps", t)
-                for start in range(0, t, chunk):
+                if burn_in:
+                    with torch.no_grad():
+                        prefix = observations[:burn_in, observation_ids].to(self.device)
+                        hist, depth = self.inputs(prefix.flatten(0, 1).float())
+                        shape = (burn_in, len(ids))
+                        reset = torch.cat((
+                            batch["done"].new_zeros((1, len(ids))),
+                            batch["done"][:burn_in - 1, ids],
+                        ))
+                        states = self.perception.recurrent_sequence(
+                            hist.unflatten(0, shape), depth.unflatten(0, shape), h, reset
+                        )
+                        h = states[-1].clone()
+                    cnn_calls += 1
+                    gru_calls += burn_in
+                for start in range(burn_in, t, chunk):
                     stop = min(start + chunk, t)
                     window = observations[start:stop, observation_ids].to(self.device)
-                    rear_maps = None
+                    gru_calls += stop - start
+                    cnn_calls += 1 if "rear" in batch else stop - start
                     teacher_actions = None
                     if "rear" in batch:
                         steps, count = window.shape[:2]
@@ -351,7 +394,6 @@ class SSRAlgorithm:
                             hist, depth, h, reset_before
                         )
                         h = states[-1]
-                        rear_maps = self.perception.rear_decoder(self.perception.rear_head(states))
                         if has_teacher:
                             teacher_actions = self.actor_critic.forward_original(
                                 torch.cat((hist[:, :, -1], zs, vs), -1).flatten(0, 1)
@@ -382,39 +424,78 @@ class SSRAlgorithm:
                     loss, parts = self.perception.prediction_loss(
                         zs, lvs, vs, target, cfg
                     )
-                    if rear_maps is not None:
-                        extra_loss, extra_parts = memory_loss(
-                            rear_maps, teacher_actions,
-                            batch, ids, cfg,
-                            slice(start, stop),
+                    if "rear" in batch:
+                        valid_rear = batch["rear_valid"][start:stop, ids] & batch["rear_covered"][start:stop, ids]
+                        rear_supervision[0] += valid_rear.sum()
+                        rear_supervision[1] += valid_rear.any(-1).sum()
+                        extra_loss, extra_parts = self.rear_prediction_loss(
+                            states, teacher_actions, batch, ids, slice(start, stop),
                         )
                         loss = loss + extra_loss
                         parts.update(extra_parts)
                     # Consistency differentiates through the original actor into perception.
                     # Only the prediction optimizer owns and updates the perception parameters.
-                    self._step(loss, "prediction", self.perception)
+                    if (profile_gradients and rear_grad is None and "rear" in batch
+                            and extra_parts["rear_map_loss"].detach() > 0):
+                        grads = torch.autograd.grad(
+                            extra_parts["rear_map_loss"], tuple(self.perception.gru.parameters()),
+                            retain_graph=True,
+                        )
+                        rear_grad = torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).detach()
+                    if self._step(loss, "prediction", self.perception):
+                        updates += 1
+                        if profile_gradients:
+                            gru_norms.append(torch.linalg.vector_norm(torch.stack([
+                                p.grad.detach().norm() for p in self.perception.gru.parameters()
+                                if p.grad is not None
+                            ])))
                     if teacher_actions is not None:
                         self.optimizers["ppo"].zero_grad(set_to_none=True)
                     h = h.detach()
-                    stats.append({k: v.detach().item() for k, v in parts.items()})
-        return (
-            {"Prediction/" + k: sum(s[k] for s in stats) / len(stats) for k in stats[0]}
-            if stats
-            else {}
-        )
+                    stats.append(torch.stack([v.detach() for v in parts.values()]))
+        metrics = {}
+        if stats:
+            metrics = {
+                "Prediction/" + k: value
+                for k, value in zip(parts, torch.stack(stats).mean(0).tolist())
+            }
+        metrics.update({
+            "Prediction/update_batches": 1,
+            "Prediction/sequences": sequences,
+            "Prediction/frames": sequences * (t - burn_in),
+            "Prediction/burn_in_frames": sequences * burn_in,
+            "Prediction/cnn_calls": cnn_calls,
+            "Prediction/gru_calls": gru_calls,
+            "Prediction/optimizer_steps": updates,
+        })
+        if "rear" in batch:
+            pixels, frames = rear_supervision.tolist()
+            metrics["Prediction/rear_supervised_pixels"] = pixels
+            metrics["Prediction/rear_supervised_frames"] = frames
+        for field, name in (("hb_valid", "base_supervised_pixels"),
+                            ("hf_valid", "foot_supervised_pixels"),
+                            ("next_valid", "next_proprio_supervised_frames")):
+            metrics["Prediction/" + name] = sources[field][burn_in:].sum().item() * cfg.auxiliary_epochs
+        if gru_norms:
+            metrics["Prediction/gru_gradient_norm"] = torch.stack(gru_norms).mean().item()
+        if rear_grad is not None:
+            metrics["Prediction/rear_to_gru_gradient_norm"] = rear_grad.item()
+        return metrics
 
     def update_foothold(self, targets):
         losses = []
-        for _ in range(self.cfg.mini_batches):
+        updates = 0
+        for _ in range(getattr(self, "auxiliary_minibatches", self.cfg.mini_batches)):
             sample = targets.sample(self.cfg.foothold_batch_size)
             if sample is None:
                 break
             loss = self.foothold.nll(*sample)
-            self._step(loss, "foothold", self.foothold)
+            updates += self._step(loss, "foothold", self.foothold)
             losses.append(loss.detach().item())
         return {
             "Foothold/nll": sum(losses) / len(losses) if losses else 0.0,
             "Foothold/labels_seen": targets.seen,
+            "Foothold/optimizer_steps": updates,
         }
 
     def update_discriminators(self, batch):
@@ -430,6 +511,8 @@ class SSRAlgorithm:
         ).flatten()
         disc = self.discriminators
         metrics = {"AMP/valid_fraction": valid.float().mean().item()}
+        minibatches = getattr(self, "auxiliary_minibatches", self.cfg.mini_batches)
+        updates = 0
         if self.cfg.discriminator_replay_size > 0:
             # Only the newest replay_size items survive a FIFO insertion.
             indices = valid.nonzero(as_tuple=False).flatten()
@@ -453,7 +536,7 @@ class SSRAlgorithm:
             losses = []
             for ids in selected[
                 torch.randperm(len(selected), device=self.device)
-            ].split(max(1, math.ceil(len(selected) / self.cfg.mini_batches))):
+            ].split(max(1, math.ceil(len(selected) / minibatches))):
                 # Bound memory independently of the rollout size.
                 ids = ids[:4096]
                 p_cur = disc.normalize(samples(fake, ids), g).detach()
@@ -466,12 +549,13 @@ class SSRAlgorithm:
                     + self.cfg.discriminator_gradient_penalty
                     * grad.square().sum(-1).mean()
                 )
-                self._step(loss, "discriminators", disc)
+                updates += self._step(loss, "discriminators", disc)
                 losses.append(loss.detach().item())
             metrics[f"AMP/discriminator_{g}"] = sum(losses) / len(losses)
+        metrics["AMP/optimizer_steps"] = updates
         return metrics
 
-    def update(self, batch, targets, memory_snapshot=None):
+    def update(self, batch, targets, memory_snapshot=None, prediction=...):
         # Sanitise the stored rollout once. A single non-finite observation (physics blow-up on one
         # env) propagates into every branch and produced the "Non-finite prediction loss" crash.
         for key, value in batch.items():
@@ -484,13 +568,28 @@ class SSRAlgorithm:
         if memory_snapshot is not None:
             memory_snapshot("sanitize")
         # No optimizer steps happen inside collection. PPO sees the exact stored actor inputs.
+        if prediction is ...:
+            prediction = batch
+        elif prediction is not None and prediction is not batch:
+            prediction = {
+                key: value.to(self.device) if torch.is_tensor(value) and key != "observation" else value
+                for key, value in prediction.items()
+            }
+            for value in prediction.values():
+                if torch.is_tensor(value) and value.is_floating_point():
+                    value.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
         metrics = {}
         for phase, update, argument in (
             ("ppo", self.update_ppo, batch),
-            ("prediction", self.update_prediction, batch),
+            ("prediction", self.update_prediction, prediction),
             ("foothold", self.update_foothold, targets),
             ("discriminators", self.update_discriminators, batch),
         ):
+            if argument is None:
+                metrics["Prediction/update_batches"] = 0
+                metrics["Prediction/optimizer_steps"] = 0
+                metrics["Prediction/sequences"] = 0
+                continue
             metrics.update(update(argument))
             self.optimizers[phase].zero_grad(set_to_none=True)
             if memory_snapshot is not None:

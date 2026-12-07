@@ -25,24 +25,39 @@ uv run --locked --python 3.11 python -c 'import torch; assert torch.cuda.is_avai
 
 ## 训练双向 SSR
 
-先用 16 个环境跑 2 次迭代，检查 Stage 0 的前进采样、PPO 更新和后方地图重建：
+用 4096 个环境启动短 PPO rollout 与独立 GRU 序列训练。PPO 每 32 步更新，辅助学习器每 128 步采样 512 条序列，每组最多 32 条。序列前 16 步用于 burn-in，之后每 32 步截断反传，episode 边界重置 hidden。
 
 ```bash
-MUJOCO_GL=egl uv run --locked --python 3.11 \
+MUJOCO_GL=egl INSTINCT_SSR_PROFILE_DETAIL=1 uv run --locked --python 3.11 \
   python scripts/stairs/train_bidirectional_ssr.py \
-  --mode scratch --num-envs 16 --max-iterations 2 --device cuda:0
+  --mode scratch --num-envs 4096 --seed 42 --device cuda:0 \
+  --ppo-rollout-steps 32 --memory-sequence-length 128 \
+  --memory-sequences-per-update 512 --memory-micro-batch 32 --memory-burn-in-steps 16 \
+  --episode-length-s 30 --gru-hidden-dim 256 --rear-latent-dim 32 \
+  --rear-map-shape 19 11 --rear-map-coef 2.0 --auxiliary-env-batch 256 \
+  --solver-iterations 20 --ls-iterations 40 --max-iterations 12
 ```
 
-正式训练使用 4096 个环境、256 步 rollout、30 秒 episode 和 30000 次迭代上限。根据 GPU 显存调整环境数：
+该命令用于对照实验 C，累计 1,572,864 个环境交互。用下列相同交互预算测量 A 和 B。三组均使用 seed 42。在同一块 GPU 上依次运行，汇总各轮总耗时后计算综合 FPS。TensorBoard 中的 `Profile/rollout_env_steps_per_s` 包含策略推理和采样，物理步进时间见 `Profile/physics_step_cuda_s`。
 
 ```bash
-MUJOCO_GL=egl uv run --locked --python 3.11 \
+MUJOCO_GL=egl INSTINCT_SSR_PROFILE_DETAIL=1 uv run --locked --python 3.11 \
+  instinct-train Instinct-stairs-Teleop-PPO-G1-V0 \
+  --num-envs 4096 --device cuda:0 --agent.seed 42 --agent.num-steps-per-env 24 \
+  --env.episode-length-s 30 --env.sim.mujoco.iterations 20 \
+  --env.sim.mujoco.ls-iterations 40 --agent.max-iterations 16
+
+MUJOCO_GL=egl INSTINCT_SSR_PROFILE_DETAIL=1 uv run --locked --python 3.11 \
   python scripts/stairs/train_bidirectional_ssr.py \
-  --mode scratch --num-envs 4096 --num-steps-per-env 256 \
-  --episode-length-s 30 --max-iterations 30000 --device cuda:0
+  --mode scratch --num-envs 4096 --seed 42 --device cuda:0 \
+  --num-steps-per-env 128 --episode-length-s 30 --gru-hidden-dim 256 \
+  --rear-latent-dim 32 --rear-map-shape 19 11 --rear-map-coef 2.0 \
+  --auxiliary-env-batch 256 --solver-iterations 20 --ls-iterations 40 --max-iterations 3
 ```
 
-日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。以后可以用 `--mode resume --checkpoint /path/to/run/last.pt` 续训，`--max-iterations` 表示累计目标。已有原版训练权重时，可用 `--mode pretrained --checkpoint /path/to/ssr.pt` 初始化。
+C 的 512 条分层样本优先覆盖有可见后方标签的窗口。使用 `Prediction/rear_supervised_pixels` 和 `Prediction/rear_supervised_frames` 核对有效监督量。若要先验证与 B 等量的辅助训练，可将 C 改为 `--memory-sequences-per-update 4096 --memory-burn-in-steps 0`。沿用 B 的 30,000 轮交互预算时，C 的累计目标为 120,000 轮。
+
+双向日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。使用 `--mode resume --checkpoint /path/to/run/last.pt` 恢复，`--max-iterations` 表示累计目标。续训从新环境状态开始累积辅助窗口，沿用 checkpoint 的课程进度和序列配置。已有原版训练权重时，可用 `--mode pretrained --checkpoint /path/to/ssr.pt` 初始化。
 
 ## 播放双向 SSR
 

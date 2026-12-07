@@ -71,6 +71,10 @@ class StairsSSREnv(InstinctRlEnv):
         except Exception:  # noqa: BLE001 - bookkeeping must never break a training step
             pass
         done = terminated | truncated
+        counts = getattr(self, "_ssr_termination_counts", None)
+        if counts is not None:
+            for name, count in counts.items():
+                count.add_(self.termination_manager.get_term(name).sum())
         if done.any():
             done_ids = done.nonzero(as_tuple=False).flatten()
             # remember failure terminations for the curriculum (a fall must never promote)

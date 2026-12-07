@@ -213,8 +213,8 @@ class SSRTests(unittest.TestCase):
     def test_terrain_specific_discriminators(self):
         alg = SSRAlgorithm(names(), replace(SSRConfig(), mini_batches=1), "cpu")
         batch = {
-            "amp_policy": torch.randn(2, 2, 395),
-            "amp_reference": torch.randn(2, 2, 395),
+            "amp_policy": torch.randn(2, 2, alg.cfg.amp_frame_dim * alg.cfg.amp_history),
+            "amp_reference": torch.randn(2, 2, alg.cfg.amp_frame_dim * alg.cfg.amp_history),
             "groups": torch.ones(2, 2, dtype=torch.long),
         }
         before = [
@@ -222,10 +222,11 @@ class SSRTests(unittest.TestCase):
             for head in alg.discriminators.heads
         ]
         metrics = alg.update_discriminators(batch)
-        self.assertEqual(set(metrics), {"AMP/discriminator_1", "AMP/valid_fraction"})
-        for g in (0, 2):
-            for k, v in alg.discriminators.heads[g].state_dict().items():
-                torch.testing.assert_close(v, before[g][k], rtol=0, atol=0)
+        self.assertIn("AMP/discriminator_1", metrics)
+        self.assertNotIn("AMP/discriminator_0", metrics)
+        self.assertEqual(metrics["AMP/optimizer_steps"], 1)
+        for k, v in alg.discriminators.heads[0].state_dict().items():
+            torch.testing.assert_close(v, before[0][k], rtol=0, atol=0)
 
     def test_amp_windows_do_not_cross_motion_or_episode_reset(self):
         ref = SimpleNamespace(
@@ -245,13 +246,14 @@ class SSRTests(unittest.TestCase):
         alg = SSRAlgorithm(names(), SSRConfig(), "cpu")
         result = alg.update_discriminators(
             {
-                "amp_policy": torch.zeros(1, 2, 395),
-                "amp_reference": torch.zeros(1, 2, 395),
+                "amp_policy": torch.zeros(1, 2, alg.cfg.amp_frame_dim * alg.cfg.amp_history),
+                "amp_reference": torch.zeros(1, 2, alg.cfg.amp_frame_dim * alg.cfg.amp_history),
                 "groups": torch.zeros(1, 2, dtype=torch.long),
                 "amp_valid": torch.zeros(1, 2, dtype=torch.bool),
             }
         )
-        self.assertEqual(result, {"AMP/valid_fraction": 0.0})
+        self.assertEqual(result["AMP/valid_fraction"], 0.0)
+        self.assertEqual(result["AMP/optimizer_steps"], 0)
         self.assertEqual(len(alg.optimizers["discriminators"].state), 0)
 
     def test_all_four_updates_and_optimizer_resume(self):
@@ -296,9 +298,9 @@ class SSRTests(unittest.TestCase):
             "velocity": state[..., 96:99],
             "next_proprio": torch.randn(t, n, 96),
             "next_valid": torch.ones(t, n, dtype=torch.bool),
-            "amp_policy": torch.randn(t, n, 395),
-            "amp_reference": torch.randn(t, n, 395),
-            "groups": torch.arange(n).expand(t, n),
+            "amp_policy": torch.randn(t, n, cfg.amp_frame_dim * cfg.amp_history),
+            "amp_reference": torch.randn(t, n, cfg.amp_frame_dim * cfg.amp_history),
+            "groups": torch.tensor([0, 1, 1]).expand(t, n),
         }
         targets = ContactTargets(n, cfg, "cpu")
         targets.add_queries(
@@ -360,7 +362,7 @@ class SSRTests(unittest.TestCase):
         self.assertEqual(load_runner_cls(task).__name__, "StairsSSRRunner")
         self.assertEqual(load_env_cls(task).__name__, "StairsSSREnv")
         self.assertEqual(
-            load_instinct_rl_cfg(task).ssr.advantage_weights, (1.0, 0.25, 0.2)
+            load_instinct_rl_cfg(task).ssr.advantage_weights, (1.0, 0.25, 0.5)
         )
         self.assertNotIn("stair_quota_stage", cfg.curriculum)
         self.assertNotIn("climb_progress", cfg.rewards["rewards"])

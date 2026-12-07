@@ -97,6 +97,9 @@ class StairsSSRRunner:
         self.memory_snapshot("runner_init")
 
     def after_training_phase(self, phase):
+        profiler = getattr(self, "performance_profiler", None)
+        if profiler is not None:
+            profiler.phase(phase.rsplit(" ", 1)[-1])
         self.memory_snapshot(phase)
 
     def memory_snapshot(self, phase):
@@ -276,6 +279,27 @@ class StairsSSRRunner:
         return batch
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        if os.environ.get("INSTINCT_SSR_PROFILE_DETAIL") == "1":
+            from .profiling import SSRProfiler
+
+            self.performance_profiler = SSRProfiler(self)
+            self.alg.profile_gradients = True
+            try:
+                with self.performance_profiler.instrument():
+                    self._learn(num_learning_iterations, init_at_random_ep_len)
+            finally:
+                self.performance_profiler = None
+                self.alg.profile_gradients = False
+        else:
+            self._learn(num_learning_iterations, init_at_random_ep_len)
+
+    def prediction_batch(self, batch):
+        return batch
+
+    def schedule_iteration(self, iteration):
+        return iteration + 1
+
+    def _learn(self, num_learning_iterations, init_at_random_ep_len=False):
         if init_at_random_ep_len:
             self.env.episode_length_buf = torch.randint_like(
                 self.env.episode_length_buf, high=self.env.max_episode_length
@@ -291,18 +315,25 @@ class StairsSSRRunner:
                 # the v57 baseline (6/8). So the capability is rebuilt clean first, then the noise fades
                 # in: 1500 clean iterations, then 0 -> 1 over the next 3000.
                 elapsed = iteration + 1
-                dr = min(1.0, max(0.0, (elapsed - DR_RAMP_START) / max(1, DR_RAMP_ITERATIONS)))
+                schedule_step = self.schedule_iteration(iteration)
+                dr = min(1.0, max(0.0, (schedule_step - DR_RAMP_START) / max(1, DR_RAMP_ITERATIONS)))
                 self.base.unwrapped._ssr_dr_scale = dr
                 # 2026-11-19 18:45: style warm-up (see algorithm.update_ppo). 0 -> 1 over the first
                 # STYLE_WARMUP iterations so a re-initialised discriminator cannot rewrite the gait.
                 warm = float(os.environ.get("INSTINCT_SSR_STYLE_WARMUP", "800"))
-                self.alg.style_scale = min(1.0, elapsed / max(warm, 1.0)) if warm > 0 else 1.0
+                self.alg.style_scale = min(1.0, schedule_step / max(warm, 1.0)) if warm > 0 else 1.0
                 self.after_training_phase(f"iter={elapsed} before_rollout")
                 batch = self.collect()
                 self.after_training_phase(f"iter={elapsed} rollout")
                 self.alg.models.train()
-                metrics = self.alg.update(batch, self.targets, self.after_training_phase)
+                prediction = self.prediction_batch(batch)
+                metrics = self.alg.update(
+                    batch, self.targets, self.after_training_phase, prediction
+                )
+                del prediction
                 self.current_learning_iteration = iteration + 1
+                metrics["Train/style_scale"] = self.alg.style_scale
+                metrics["Train/domain_randomization_scale"] = dr
                 self.after_update(batch, metrics)
                 for k, name in enumerate(("task", "foothold", "style")):
                     metrics["Reward/" + name] = batch["reward"][..., k].mean().item()
@@ -316,9 +347,10 @@ class StairsSSRRunner:
                     metrics["Train/episode_length_steps"] = (
                         batch["episode_length"][batch["done"]].float().mean().item()
                     )
+                    metrics["Train/episode_length_s"] = metrics["Train/episode_length_steps"] * self.base.step_dt
                 del batch
                 self.after_iteration(metrics)
-                self.memory_snapshot(f"iter={elapsed} released")
+                self.after_training_phase(f"iter={elapsed} released")
                 # Preserve reward-term and termination diagnostics from the existing managers.
                 totals, counts = defaultdict(float), defaultdict(int)
                 for count, log in self.episode_logs:
@@ -326,7 +358,13 @@ class StairsSSRRunner:
                         totals[key] += count * value
                         counts[key] += count
                 metrics.update({k: totals[k] / counts[k] for k in totals})
+                profiler = getattr(self, "performance_profiler", None)
+                if profiler is not None:
+                    metrics.update(profiler.report())
                 metrics["Train/seconds"] = time.monotonic() - t
+                metrics["Train/environment_steps_per_s"] = (
+                    self.env.num_envs * self.num_steps_per_env / metrics["Train/seconds"]
+                )
                 if self.writer:
                     for name, value in metrics.items():
                         self.writer.add_scalar(name, value, iteration + 1)

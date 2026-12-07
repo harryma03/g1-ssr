@@ -143,3 +143,8 @@ class G1BidirectionalSSRRunnerCfg(G1StairsSSRRunnerCfg):
     ssr_checkpoint: str | None = None
     ssr_mode: str | None = None
     solver_diagnostics: bool = False
+    ppo_rollout_steps: int | None = None
+    memory_sequence_length: int = 128
+    memory_sequences_per_update: int = 512
+    memory_micro_batch: int = 32
+    memory_burn_in_steps: int = 16

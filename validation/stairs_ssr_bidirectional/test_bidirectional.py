@@ -302,6 +302,8 @@ class BidirectionalTests(unittest.TestCase):
         runner.collect = collect
         runner.alg = types.SimpleNamespace(models=torch.nn.Identity(), update=lambda *_: {})
         runner.current_learning_iteration = 0
+        runner.env = types.SimpleNamespace(num_envs=2)
+        runner.num_steps_per_env = 2
         runner.profile_memory = False
         runner.targets = types.SimpleNamespace(seen=0)
         runner.log_dir = runner.writer = None
@@ -313,6 +315,39 @@ class BidirectionalTests(unittest.TestCase):
         runner.learn(3)
         self.assertEqual(len(allocations), 3)
         self.assertIsNone(allocations[-1]())
+
+    def test_auxiliary_windows_keep_environment_order_and_episode_boundaries(self):
+        from instinct_mj.rl.stairs_ssr.sequence_buffer import AuxiliarySequences
+
+        buffer = AuxiliarySequences(length=4, sample_count=2, burn_in=1)
+
+        def make(start):
+            samples = torch.arange(start, start + 4).reshape(2, 2)
+            return {
+                "observation": samples[..., None].float(),
+                "initial_hidden": torch.tensor([[1.0], [2.0]]),
+                "done": samples == 2,
+                "state": torch.zeros(2, 2, 399),
+                "actor": torch.zeros(2, 2, 179),
+                "rear": torch.zeros(2, 2, 1),
+                "rear_valid": torch.ones(2, 2, 1, dtype=torch.bool),
+                "rear_covered": torch.ones(2, 2, 1, dtype=torch.bool),
+                "terrain_class": torch.tensor([[0, 1], [0, 1]]),
+            }
+
+        self.assertIsNone(buffer.append(make(0)))
+        latest = make(4)
+        latest["teacher_action"] = torch.ones(2, 2, 29)
+        latest["teacher_valid"] = torch.ones(2, 2, dtype=torch.bool)
+        batch = buffer.append(latest)
+        torch.testing.assert_close(batch["observation"][..., 0], torch.arange(8).reshape(4, 2).float())
+        self.assertEqual(batch["done"].nonzero().tolist(), [[1, 0]])
+        self.assertEqual(batch["burn_in"], 1)
+        self.assertFalse(batch["teacher_valid"][:2].any())
+        self.assertTrue(batch["teacher_valid"][2:].all())
+        torch.testing.assert_close(batch["teacher_action"][2:], latest["teacher_action"])
+        self.assertEqual(buffer.steps, 0)
+        self.assertEqual(buffer.fragments, [])
 
     def test_ppo_and_prediction_update_with_finite_gradients(self):
         alg = algorithm()
@@ -348,7 +383,26 @@ class BidirectionalTests(unittest.TestCase):
         )
         weight = next(alg.perception.gru.h_proj.parameters())
         before = weight.detach().clone()
-        metrics = alg.update_ppo(batch) | alg.update_prediction(batch)
+        from copy import deepcopy
+
+        reference = deepcopy(alg)
+        # Compare the accumulated gradients directly. Adam can amplify
+        # rounding differences for parameters with nearly zero gradients.
+        for learner in (alg, reference):
+            learner.optimizers["ppo"] = torch.optim.SGD(
+                learner.actor_critic.parameters(), lr=alg.cfg.learning_rate
+            )
+        alg.cfg.ppo_max_samples = 3
+        torch.manual_seed(83)
+        ppo = alg.update_ppo(batch)
+        torch.manual_seed(83)
+        expected_ppo = reference.update_ppo(batch)
+        self.assertEqual(ppo["PPO/optimizer_steps"], expected_ppo["PPO/optimizer_steps"])
+        self.assertLess(ppo["PPO/microbatch_samples"], ppo["PPO/minibatch_samples"])
+        for actual, expected in zip(alg.actor_critic.parameters(), reference.actor_critic.parameters()):
+            torch.testing.assert_close(actual.grad, expected.grad, atol=1e-6, rtol=1e-5)
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+        metrics = ppo | alg.update_prediction(batch)
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertEqual(getattr(alg, "skipped", {}), {})
         self.assertFalse(torch.equal(weight, before))

@@ -25,7 +25,7 @@ def dataset_exhausted(
 
     Args:
         env: The environment object.
-        reset_without_notice: whether to reset the environment without returning True.
+        reset_without_notice: whether to resample the reference without ending the episode.
     Returns:
         True if the dataset is exhausted, False otherwise.
     """
@@ -36,8 +36,13 @@ def dataset_exhausted(
     if print_reason and return_.any():
         print("dataset_exhausted: ", return_.sum())
     if reset_without_notice:
-        motion_reference.reset(env_ids=return_.nonzero(as_tuple=True)[0])
-        return_[:] = False
+        exhausted = return_.nonzero(as_tuple=True)[0]
+        counts = getattr(env, "_ssr_reference_resamples", None)
+        if counts is not None:
+            counts.add_(exhausted.numel())
+        if exhausted.numel():
+            motion_reference.reset(env_ids=exhausted)
+            return_.zero_()
     return return_
 
 

@@ -19,6 +19,11 @@ def parse_args(argv=None):
     parser.add_argument("--max-iterations", type=int, default=30000,
                         help="target total iterations, including those already completed on resume")
     parser.add_argument("--num-steps-per-env", type=int)
+    parser.add_argument("--ppo-rollout-steps", type=int)
+    parser.add_argument("--memory-sequence-length", type=int)
+    parser.add_argument("--memory-sequences-per-update", type=int)
+    parser.add_argument("--memory-micro-batch", type=int)
+    parser.add_argument("--memory-burn-in-steps", type=int)
     parser.add_argument("--episode-length-s", type=float)
     parser.add_argument("--gru-hidden-dim", type=int)
     parser.add_argument("--rear-latent-dim", type=int)
@@ -26,6 +31,7 @@ def parse_args(argv=None):
     parser.add_argument("--rear-map-coef", type=float)
     parser.add_argument("--auxiliary-env-batch", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--solver-iterations", type=int)
     parser.add_argument("--ls-iterations", type=int)
     parser.add_argument("--nconmax", type=int)
@@ -68,6 +74,16 @@ def training_config(args, config_type, resume=None):
         cfg.env.episode_length_s = resume.get("episode_length_s", cfg.env.episode_length_s)
     agent.ssr_checkpoint = str(args.checkpoint) if args.checkpoint else None
     agent.ssr_mode = args.mode
+    memory_options = (
+        "ppo_rollout_steps", "memory_sequence_length", "memory_sequences_per_update",
+        "memory_micro_batch", "memory_burn_in_steps",
+    )
+    for key in memory_options:
+        value = getattr(args, key, None)
+        if value is None and resume is not None:
+            value = resume.get("memory_config", {}).get(key)
+        if value is not None:
+            setattr(agent, key, value)
     agent.solver_diagnostics = args.solver_diagnostics
     if args.solver_iterations is not None:
         cfg.env.sim.mujoco.iterations = args.solver_iterations
@@ -78,10 +94,16 @@ def training_config(args, config_type, resume=None):
     if args.njmax is not None:
         cfg.env.sim.njmax = args.njmax
     agent.max_iterations = args.max_iterations
+    if getattr(args, "seed", None) is not None:
+        agent.seed = args.seed
     if args.num_steps_per_env is not None:
         agent.num_steps_per_env = args.num_steps_per_env
     if args.episode_length_s is not None:
         cfg.env.episode_length_s = args.episode_length_s
+    if getattr(agent, "ppo_rollout_steps", None) is not None:
+        if args.num_steps_per_env is not None and args.num_steps_per_env != agent.ppo_rollout_steps:
+            raise ValueError("--num-steps-per-env and --ppo-rollout-steps must match when both are supplied")
+        agent.num_steps_per_env = agent.ppo_rollout_steps
     updates = {}
     for key in ("gru_hidden_dim", "rear_latent_dim", "rear_map_shape",
                 "rear_map_coef", "auxiliary_env_batch"):
@@ -109,6 +131,7 @@ def main(argv=None):
         args.mode = mode
         if mode == "resume":
             resume = {key: checkpoint[key] for key in ("ssr_config", "curriculum_config", "rollout_steps")}
+            resume["memory_config"] = checkpoint.get("memory_config", {})
             resume["num_envs"] = checkpoint.get("num_envs", len(checkpoint["role_rank"]))
             if "episode_length_s" in checkpoint:
                 resume["episode_length_s"] = checkpoint["episode_length_s"]

@@ -89,15 +89,18 @@ class Perception(nn.Module):
 
     def forward_sequence(self, history, depth, hidden, reset_before):
         """Batch feed-forward layers over a TBPTT window, preserving GRU order."""
+        states = self.recurrent_sequence(history, depth, hidden, reset_before)
+        z, velocity, logvar = self._predict(history, states)
+        return z, velocity, states, logvar
+
+    def recurrent_sequence(self, history, depth, hidden, reset_before):
         t, n = history.shape[:2]
         features = self._encode(history.flatten(0, 1), depth.flatten(0, 1)).unflatten(0, (t, n))
         states = []
         for inputs, reset in zip(features.unbind(), reset_before.unbind()):
             hidden = self.gru(inputs, hidden.masked_fill(reset[:, None], 0))
             states.append(hidden)
-        states = torch.stack(states)
-        z, velocity, logvar = self._predict(history, states)
-        return z, velocity, states, logvar
+        return torch.stack(states)
 
     def prediction_loss(self, latent, logvar, velocity, target, cfg):
         zf, zb, mu = latent.split(16, -1)
