@@ -32,6 +32,21 @@ rear map 为 19×11，重建损失权重为 2.0。启动脚本的 `--help` 列�
 `Performance/gpu_memory`。显存标量以 MiB 记录 PyTorch 峰值保留显存，也要查看
 `nvidia-smi` 的进程峰值以覆盖 Warp 等分配。
 
+## 显存排查
+
+在训练机独占 GPU 时，先从 1024 环境、128 步 rollout 和辅助批次 8 开始测量。连续完成三轮且显存有余量后，再分别提高环境数和 rollout 长度：
+
+```bash
+INSTINCT_SSR_PROFILE_MEMORY=1 MUJOCO_GL=egl uv run --locked --python 3.11 \
+  python scripts/stairs/train_bidirectional_ssr.py --mode scratch --device cuda:0 \
+  --num-envs 1024 --num-steps-per-env 128 --auxiliary-env-batch 8 \
+  --episode-length-s 30 --max-iterations 3
+```
+
+`rollout_storage` 是 rollout 张量的实际字节数。`peak_allocated` 是对应阶段的 PyTorch 峰值，包含仍存活的 rollout 和仿真张量。`peak_reserved` 还包含 PyTorch 分配器缓存。`device_used` 是采样时整卡占用，包含 Warp 和其他进程。对比每轮 `released` 的 `allocated`，并用 `nvidia-smi` 单独观察训练进程的总显存。
+
+CUDA Graph 保持启用。默认单次 PPO 更新最多使用 8192 条样本，prediction 的每个 TBPTT 子批次最多使用 32 条环境序列；默认辅助批次仍是 8。整轮样本继续参与更新。若要测 4096 环境，先确认 4096×128 可以完成三轮，再测试 4096×256。后续验证环境、Teacher 和后退诊断会额外使用显存，因此建议保留余量。
+
 ## 课程与记忆
 
 | 阶段 | 主往返课程 | 仅前进环境目标占比 | 参数更新 |

@@ -39,6 +39,12 @@ class ContactTargets:
         confirmed = self.contact_count == self.cfg.contact_confirm_steps
         times, envs, feet = (self.pending & confirmed[None]).nonzero(as_tuple=True)
         if len(times):
+            self.seen += len(times)
+            # Sample indices first so synchronized contacts do not materialize
+            # all 431 floats per label before applying the replay capacity.
+            if len(times) > len(self.replay):
+                keep = torch.randperm(len(times), device=self.device)[:len(self.replay)]
+                times, envs, feet = times[keep], envs[keep], feet[keep]
             target = rotate_xy(
                 self.first_position[envs, feet] - self.origins[times, envs],
                 -self.yaws[times, envs],
@@ -46,12 +52,6 @@ class ContactTargets:
             data = torch.cat(
                 (self.queries[times, envs], feet[:, None].float(), target), -1
             )
-            self.seen += len(data)
-            # Random subsampling prevents a synchronized large contact batch favoring late envs.
-            if len(data) > len(self.replay):
-                data = data[
-                    torch.randperm(len(data), device=self.device)[: len(self.replay)]
-                ]
             ids = (torch.arange(len(data), device=self.device) + self.cursor) % len(
                 self.replay
             )

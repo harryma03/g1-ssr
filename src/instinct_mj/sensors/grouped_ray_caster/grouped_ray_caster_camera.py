@@ -360,19 +360,19 @@ class GroupedRayCasterCamera(GroupedRayCaster):
             self._camera_data.quat_w_world[env_ids] = quat_w
             self._frame += 1
 
-        quat_w_expanded = quat_w.unsqueeze(1).expand(-1, self.num_rays, -1).reshape(-1, 4)
-        ray_starts_flat = self.ray_starts.reshape(-1, 3)
-        ray_dirs_flat = self.ray_directions.reshape(-1, 3)
-        ray_starts_w = math_utils.quat_apply(quat_w_expanded, ray_starts_flat).view(self._num_envs, self.num_rays, 3)
-        ray_starts_w += pos_w.unsqueeze(1)
-        ray_directions_w = math_utils.quat_apply(quat_w_expanded, ray_dirs_flat).view(self._num_envs, self.num_rays, 3)
-
-        self._write_world_rays_to_backend(ray_starts_w, ray_directions_w)
-
-        self._cached_world_origins = ray_starts_w
-        self._cached_world_rays = ray_directions_w
+        rot = math_utils.matrix_from_quat(quat_w)
+        assert self._ray_pnt is not None and self._ray_vec is not None
+        origins = wp.to_torch(self._ray_pnt).view(self._num_envs, self.num_rays, 3)
+        directions = wp.to_torch(self._ray_vec).view_as(origins)
+        # Write into the same backend buffers captured by the CUDA graph.
+        # The postprocessor can read the same storage through these views.
+        torch.bmm(self.ray_starts, rot.transpose(1, 2), out=origins)
+        origins.add_(pos_w.unsqueeze(1))
+        torch.bmm(self.ray_directions, rot.transpose(1, 2), out=directions)
+        self._cached_world_origins = origins
+        self._cached_world_rays = directions
         self._cached_frame_pos = pos_w.unsqueeze(1)
-        self._cached_frame_mat = math_utils.matrix_from_quat(quat_w).unsqueeze(1)
+        self._cached_frame_mat = rot.unsqueeze(1)
 
     def postprocess_rays(self) -> None:
         super().postprocess_rays()
@@ -386,22 +386,15 @@ class GroupedRayCasterCamera(GroupedRayCaster):
                     stale_cached_outputs[data_type] = self._camera_data.output[data_type][stale_env_ids].clone()
 
         raycast_data = self.raycast_data
-        ray_directions_w = self._cached_world_rays
+        distances = raycast_data.distances
 
-        quat_w = self._camera_data.quat_w_world
-        ray_depth_camera = raycast_data.distances.clone()
-        ray_depth_camera[ray_depth_camera < 0] = float("inf")
-        ray_depth_image = raycast_data.distances.clone()
-        ray_depth_image[ray_depth_image < 0] = float("nan")
-
-        # update output buffers
         if "distance_to_image_plane" in self.cfg.data_types:
-            # Use the camera frame with +X as the forward axis.
-            quat_inv = math_utils.quat_inv(quat_w).unsqueeze(1).expand(-1, self.num_rays, -1).reshape(-1, 4)
-            image_ray_vec = (ray_depth_image[:, :, None] * ray_directions_w).reshape(-1, 3)
-            distance_to_image_plane = math_utils.quat_apply(quat_inv, image_ray_vec).view(
-                self._num_envs, self.num_rays, 3
-            )[:, :, 0]
+            # Projection onto the camera's world-space forward axis gives
+            # the same depth as rotating an entire hit vector back to camera space.
+            forward = math_utils.matrix_from_quat(self._camera_data.quat_w_world)[:, :, :1]
+            distance_to_image_plane = torch.bmm(self._cached_world_rays, forward).squeeze(-1)
+            distance_to_image_plane.mul_(distances)
+            distance_to_image_plane.masked_fill_(distances < 0, float("nan"))
             # apply the maximum distance after the transformation
             if self.cfg.depth_clipping_behavior == "max":
                 distance_to_image_plane = torch.clip(distance_to_image_plane, max=self.cfg.max_distance)
@@ -412,6 +405,7 @@ class GroupedRayCasterCamera(GroupedRayCaster):
             self._camera_data.output["distance_to_image_plane"] = distance_to_image_plane.view(-1, *self.image_shape, 1)
 
         if "distance_to_camera" in self.cfg.data_types:
+            ray_depth_camera = distances.masked_fill(distances < 0, float("inf"))
             if self.cfg.depth_clipping_behavior == "max":
                 ray_depth_camera = torch.clip(ray_depth_camera, max=self.cfg.max_distance)
             elif self.cfg.depth_clipping_behavior == "zero":

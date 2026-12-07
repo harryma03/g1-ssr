@@ -92,6 +92,28 @@ class StairsSSRRunner:
         self._observations = None
         self.git_repos = []
         self.episode_logs = []
+        self.profile_memory = self.device.type == "cuda" and os.getenv("INSTINCT_SSR_PROFILE_MEMORY") == "1"
+        self.memory_peak_reserved = 0
+        self.memory_snapshot("runner_init")
+
+    def memory_snapshot(self, phase):
+        if not self.profile_memory:
+            return
+        torch.cuda.synchronize(self.device)
+        free, total = torch.cuda.mem_get_info(self.device)
+        allocated = torch.cuda.memory_allocated(self.device)
+        reserved = torch.cuda.memory_reserved(self.device)
+        peak = torch.cuda.max_memory_allocated(self.device)
+        peak_reserved = torch.cuda.max_memory_reserved(self.device)
+        self.memory_peak_reserved = max(self.memory_peak_reserved, peak_reserved)
+        mib = 1024 ** 2
+        print(
+            f"[SSR memory] {phase} allocated={allocated / mib:.1f} MiB "
+            f"reserved={reserved / mib:.1f} MiB peak_allocated={peak / mib:.1f} MiB "
+            f"peak_reserved={peak_reserved / mib:.1f} MiB device_used={(total - free) / mib:.1f} MiB",
+            flush=True,
+        )
+        torch.cuda.reset_peak_memory_stats(self.device)
 
     def add_git_repo_to_log(self, path):
         self.git_repos.append(str(path))
@@ -143,7 +165,11 @@ class StairsSSRRunner:
         if self.base.cfg.is_finite_horizon:
             terminated = terminated | terminal["truncated"]
         if "ssr_episode_log" in extras:
-            self.episode_logs.append((int(done.sum()), extras["ssr_episode_log"]))
+            log = {
+                k: float(v) for k, v in extras["ssr_episode_log"].items()
+                if isinstance(v, (float, int)) or (torch.is_tensor(v) and v.numel() == 1)
+            }
+            self.episode_logs.append((int(done.sum()), log))
         nv = self.alg.actor_critic.value(terminal_state)
         mnv = self.alg.actor_critic.value(self.alg.mirror.critic(terminal_state))
         hg, valid = geometry(self.base).patch(
@@ -179,17 +205,16 @@ class StairsSSRRunner:
             "next_proprio": terminal_state[:, :96],
             "next_valid": ~done,
             "velocity": critic_obs[:, 96:99],
+            "hb": critic_obs[:, 119:299],
+            "hf": critic_obs[:, 299:399],
             "amp_policy": amp,
             "amp_reference": reference,
             "amp_valid": amp_valid,
             "groups": data["groups"],
-            "hb": data["hb"],
-            "hf": data["hf"],
             "hb_valid": data["hb_valid"],
             "hf_valid": data["hf_valid"],
             **additional,
         }
-        record = {k: v.detach().clone() for k, v in record.items()}
         self._observations = extras["observations"]
         return next_obs, extras["observations"]["critic"], record
 
@@ -199,6 +224,7 @@ class StairsSSRRunner:
     def complete_rollout_labels(self, labels, terminal, done, style_reward):
         pass
 
+    @torch.no_grad()
     def collect(self):
         self.episode_logs = []
         if self.targets is None:
@@ -215,10 +241,16 @@ class StairsSSRRunner:
         for step in range(self.num_steps_per_env):
             obs, critic, record = self.rollout_step(obs, critic)
             for key, value in record.items():
+                if key in ("hb", "hf", "velocity"):
+                    # These are exact slices of the already stored critic state.
+                    continue
                 if step == 0:
                     batch[key] = value.new_empty((self.num_steps_per_env, *value.shape))
                 batch[key][step].copy_(value)
         batch["initial_hidden"] = start
+        if self.profile_memory:
+            nbytes = sum(value.nbytes for value in batch.values())
+            print(f"[SSR memory] rollout_storage={nbytes / (1024 ** 2):.1f} MiB", flush=True)
         return batch
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
@@ -243,9 +275,11 @@ class StairsSSRRunner:
                 # STYLE_WARMUP iterations so a re-initialised discriminator cannot rewrite the gait.
                 warm = float(os.environ.get("INSTINCT_SSR_STYLE_WARMUP", "800"))
                 self.alg.style_scale = min(1.0, elapsed / max(warm, 1.0)) if warm > 0 else 1.0
+                self.memory_snapshot(f"iter={elapsed} before_rollout")
                 batch = self.collect()
+                self.memory_snapshot(f"iter={elapsed} rollout")
                 self.alg.models.train()
-                metrics = self.alg.update(batch, self.targets)
+                metrics = self.alg.update(batch, self.targets, self.memory_snapshot)
                 self.current_learning_iteration = iteration + 1
                 self.after_update(batch, metrics)
                 for k, name in enumerate(("task", "foothold", "style")):
@@ -260,15 +294,15 @@ class StairsSSRRunner:
                     metrics["Train/episode_length_steps"] = (
                         batch["episode_length"][batch["done"]].float().mean().item()
                     )
+                del batch
+                self.after_iteration(metrics)
+                self.memory_snapshot(f"iter={elapsed} released")
                 # Preserve reward-term and termination diagnostics from the existing managers.
                 totals, counts = defaultdict(float), defaultdict(int)
                 for count, log in self.episode_logs:
                     for key, value in log.items():
-                        if isinstance(value, (int, float)) or (
-                            isinstance(value, torch.Tensor) and value.numel() == 1
-                        ):
-                            totals[key] += count * float(value)
-                            counts[key] += count
+                        totals[key] += count * value
+                        counts[key] += count
                 metrics.update({k: totals[k] / counts[k] for k in totals})
                 metrics["Train/seconds"] = time.monotonic() - t
                 if self.writer:
@@ -330,6 +364,9 @@ class StairsSSRRunner:
         os.replace(temporary, path)
 
     def after_update(self, batch, metrics):
+        pass
+
+    def after_iteration(self, metrics):
         pass
 
     def checkpoint_metadata(self):

@@ -220,12 +220,15 @@ class MultiDiscriminator(nn.Module):
                 self.replay_mask[ids, g] = True
 
     @torch.no_grad()
-    def sample_replay(self, group: int, n: int):
+    def sample_replay(self, group: int, n: int, max_samples: int | None = None):
         """Random slice of the replay buffer for ``group``; ``None`` while it is still (nearly) empty."""
         ids = self.replay_mask[:, group].nonzero(as_tuple=False).flatten()
         if len(ids) < max(64, n // 4):
             return None
-        pick = ids[torch.randint(0, len(ids), (min(n, len(ids)),), device=ids.device)]
+        size = min(n, len(ids))
+        if max_samples is not None:
+            size = min(size, max_samples)
+        pick = ids[torch.randint(0, len(ids), (size,), device=ids.device)]
         return self.replay[pick, group]
 
     @torch.no_grad()

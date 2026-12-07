@@ -8,7 +8,7 @@ import torch
 from .config import BidirectionalSSRConfig
 from .curriculum import BidirectionalCurriculumCfg, BidirectionalCurriculumManager
 from .memory import CameraCoverage, edge_totals, masked_mean
-from .runner import DeploymentPolicy, StairsSSRRunner, packed
+from .runner import DeploymentPolicy, StairsSSRRunner
 from .route import FINISH, forward_style_pair
 from .terrain import geometry
 
@@ -191,6 +191,9 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         }[mode]
         print(f"[SSR] {message} | stage={self.curriculum.stage} | iteration={self.current_learning_iteration}",
               flush=True)
+        if self.cfg.auxiliary_env_batch != self.cfg.prediction_env_batch:
+            print(f"[SSR] Prediction limits each TBPTT update to {self.cfg.prediction_env_batch} "
+                  f"sequences (requested {self.cfg.auxiliary_env_batch})", flush=True)
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         try:
@@ -230,11 +233,12 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         history, depth = self.alg.inputs(obs)
         forward = history[:, -1, 6] > 0
         teacher_valid = torch.zeros_like(forward)
-        teacher_action = history.new_zeros((len(history), self.env.num_actions))
+        teacher = {}
         if self.teacher_perception is not None:
             z, v, self.teacher_hidden, _ = self.teacher_perception(history, depth, self.teacher_hidden)
             teacher_action = self.teacher_actor.forward_original(torch.cat((history[:, -1], z, v), -1))
             teacher_valid = self.teacher_ready & forward
+            teacher["teacher_action"] = teacher_action
         prediction = self.alg.perception.rear_decoder(self.alg.perception.rear_head(hidden))
         style = forward_style_pair(history[:, -2, 6], history[:, -1, 6])
         backwards = history[:, -1, 6] < 0
@@ -243,7 +247,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         eligible &= self.command.steps == self.curriculum.backward_steps
         return {
             "rear": rear.to(torch.float16), "rear_valid": valid, "rear_covered": covered,
-            "teacher_action": teacher_action, "teacher_valid": teacher_valid,
+            **teacher, "teacher_valid": teacher_valid,
             "style_mask": style, "memory_prediction": prediction.to(torch.float16),
             "memory_eligible": eligible, "backward": backwards,
             "hidden_norm": hidden.norm(dim=-1).mean(),
@@ -251,7 +255,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         }
 
     def complete_rollout_labels(self, labels, terminal, done, style_reward):
-        history, _ = self.alg.inputs(packed(terminal["observations"]["policy"]))
+        history = terminal["proprio_history"].reshape(self.env.num_envs, 8, 96)
         next_forward = history[:, -1, 6] > 0
         labels["style_mask"] &= next_forward
         labels["next_style_mask"] = forward_style_pair(history[:, -2, 6], history[:, -1, 6])
@@ -295,17 +299,17 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             "Curriculum/forward_treads": masked_mean(batch["route_treads_out"].float(), eligible).item(),
             "Curriculum/backward_treads": masked_mean(batch["route_treads_back"].float(), eligible).item(),
             "Tracking/backward_velocity_error": masked_mean(
-                (batch["actor"][..., 6] - batch["velocity"][..., 0]).abs(), batch["backward"]
+                (batch["actor"][..., 6] - batch["state"][..., 96]).abs(), batch["backward"]
             ).item(),
             "Tracking/forward_velocity_error": masked_mean(
-                (batch["actor"][..., 6] - batch["velocity"][..., 0]).abs(),
+                (batch["actor"][..., 6] - batch["state"][..., 96]).abs(),
                 batch["actor"][..., 6] > 0,
             ).item(),
             "Memory/hidden_norm": batch["hidden_norm"].mean().item(),
             "Loss/forward_teacher_consistency": metrics["Prediction/forward_teacher_consistency"],
             "Loss/rear_map": metrics["Prediction/rear_map_loss"],
             "Performance/gpu_memory": (
-                torch.cuda.max_memory_reserved(self.device) / (1024 ** 2)
+                max(self.memory_peak_reserved, torch.cuda.max_memory_reserved(self.device)) / (1024 ** 2)
                 if self.device.type == "cuda" else 0.0
             ),
         })
@@ -319,37 +323,43 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             ("backward_downstairs", ascending, enough_back & finished),
         ):
             metrics["Success/" + direction] = masked_mean(passed.float(), stairs & route).item()
-        predictions = batch["memory_prediction"].float()
-        target = batch["rear"].float()
-        valid = batch["rear_valid"] & batch["rear_covered"]
-        mask = valid & batch["memory_eligible"][..., None]
-        square = (predictions - target).square()
-        edge_sum, edges = 0.0, 0
-        # Bounded temporary memory for the pairwise edge distances.
-        for start in range(0, len(predictions), 4):
-            s = slice(start, start + 4)
-            active = batch["memory_eligible"][s] & mask[s].any(-1)
-            if active.any():
-                errors, count = edge_totals(
-                    predictions[s][active], target[s][active], mask[s][active], cfg.rear_map_shape
-                )
-                edge_sum += errors
-                edges += count
         totals = {
             "episodes": int(eligible.sum()),
             "successful": int((success & eligible).sum()),
             "falls": int((batch["fall"] & eligible).sum()),
-            "squares": float(torch.where(mask, square, 0).sum()),
-            "pixels": int(mask.sum()),
-            "edge_sum": float(edge_sum), "edges": int(edges),
+            "squares": 0.0, "pixels": 0, "edge_sum": 0.0, "edges": 0,
         }
-        metrics["Memory/rear_map_valid_fraction"] = valid.float().mean().item()
+        valid_pixels = 0
+        # Bound diagnostics by samples, including the edge-pair tensor on later stages.
+        predictions = batch["memory_prediction"].flatten(0, 1)
+        targets = batch["rear"].flatten(0, 1)
+        rear_valid = batch["rear_valid"].flatten(0, 1)
+        rear_covered = batch["rear_covered"].flatten(0, 1)
+        memory_eligible = batch["memory_eligible"].flatten()
+        for start in range(0, len(predictions), 4096):
+            sl = slice(start, start + 4096)
+            valid = rear_valid[sl] & rear_covered[sl]
+            valid_pixels += int(valid.sum())
+            active = memory_eligible[sl] & valid.any(-1)
+            if active.any():
+                prediction = predictions[sl][active].float()
+                target = targets[sl][active].float()
+                mask = valid[active]
+                errors, edges = edge_totals(prediction, target, mask, cfg.rear_map_shape)
+                totals["squares"] += float(torch.where(mask, (prediction - target).square(), 0).sum())
+                totals["pixels"] += int(mask.sum())
+                totals["edge_sum"] += float(errors)
+                totals["edges"] += int(edges)
+        metrics["Memory/rear_map_valid_fraction"] = valid_pixels / rear_valid.numel()
         metrics["Memory/rear_map_rmse"] = (totals["squares"] / max(1, totals["pixels"])) ** 0.5
         metrics["Memory/rear_map_edge_error"] = totals["edge_sum"] / max(1, totals["edges"])
         metrics["Prediction/rear_map_edge_error"] = metrics["Memory/rear_map_edge_error"]
         metrics["Prediction/rear_map_valid_fraction"] = metrics["Memory/rear_map_valid_fraction"]
         for key, value in totals.items():
             self.window_totals[key] = self.window_totals.get(key, 0) + value
+    @torch.no_grad()
+    def after_iteration(self, metrics):
+        manager = self.curriculum
         if self.current_learning_iteration % manager.cfg.evaluation_interval:
             return
         forward, baseline = self.evaluate_forward()

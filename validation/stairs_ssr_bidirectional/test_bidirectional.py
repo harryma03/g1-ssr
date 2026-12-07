@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+import weakref
 import xml.etree.ElementTree as ET
 
 import torch
@@ -24,6 +25,7 @@ from instinct_mj.rl.stairs_ssr.bidirectional import BidirectionalDeploymentPolic
 from instinct_mj.rl.stairs_ssr.config import BidirectionalSSRConfig, SSRConfig
 from instinct_mj.rl.stairs_ssr.curriculum import BidirectionalCurriculumCfg, BidirectionalCurriculumManager
 from instinct_mj.rl.stairs_ssr.memory import edge_totals
+from instinct_mj.rl.stairs_ssr.runner import StairsSSRRunner
 from instinct_mj.rl.stairs_ssr.route import (
     BACKWARD, FINISH, FORWARD, HOLD, command_direction, forward_style_pair, next_phase,
 )
@@ -250,6 +252,34 @@ class BidirectionalTests(unittest.TestCase):
         self.assertEqual(cfg.agent.ssr.rear_map_shape, (21, 13))
         self.assertEqual(cfg.agent.ssr.rear_map_coef, 1.5)
         self.assertEqual(cfg.env.episode_length_s, 30)
+
+    def test_rollout_released_before_next_collection(self):
+        def collect():
+            if allocations:
+                self.assertIsNone(allocations[-1]())
+            reward = torch.zeros(2, 2, 3)
+            allocations.append(weakref.ref(reward))
+            return {
+                "reward": reward, "done": torch.zeros(2, 2, dtype=torch.bool),
+                "terminated": torch.zeros(2, 2, dtype=torch.bool),
+            }
+
+        runner = StairsSSRRunner.__new__(StairsSSRRunner)
+        allocations = []
+        runner.collect = collect
+        runner.alg = types.SimpleNamespace(models=torch.nn.Identity(), update=lambda *_: {})
+        runner.current_learning_iteration = 0
+        runner.profile_memory = False
+        runner.targets = types.SimpleNamespace(seen=0)
+        runner.log_dir = runner.writer = None
+        runner.episode_logs = []
+        runner.train_cfg = {"log_interval": 4}
+        terrain = types.SimpleNamespace(terrain_levels=torch.zeros(2))
+        runner.base = types.SimpleNamespace(scene=types.SimpleNamespace(terrain=terrain))
+        runner.base.unwrapped = runner.base
+        runner.learn(3)
+        self.assertEqual(len(allocations), 3)
+        self.assertIsNone(allocations[-1]())
 
     def test_ppo_and_prediction_update_with_finite_gradients(self):
         alg = algorithm()

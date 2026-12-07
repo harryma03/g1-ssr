@@ -9,6 +9,7 @@ from .terrain import geometry
 
 
 class StairsSSREnv(InstinctRlEnv):
+    ssr_bidirectional = False
     def __init__(self, cfg, device, **kwargs):
         cfg.auto_reset = False
         super().__init__(cfg, device, **kwargs)
@@ -44,16 +45,19 @@ class StairsSSREnv(InstinctRlEnv):
         # These flags belong to manager buffers. Preserve both independently: a fall
         # on the last episode step can be a true termination AND a timeout.
         terminated, truncated = terminated.clone(), truncated.clone()
-        terminal = {
-            k: (
-                v.clone()
-                if isinstance(v, torch.Tensor)
-                else {n: x.clone() for n, x in v.items()}
-            )
-            for k, v in obs.items()
+        payload = mdp.physical(self)
+        # Only fields consumed after auto-reset need a snapshot. The next
+        # observation already carries depth and AMP for the next transition.
+        payload = {key: payload[key].detach().clone()
+                   for key in ("root", "sole", "foot_yaw", "contact")}
+        critic = obs["critic"]
+        payload["observations"] = {
+            "critic": critic.clone() if torch.is_tensor(critic) else {
+                name: value.clone() for name, value in critic.items()
+            }
         }
-        payload = self.ssr_state()
-        payload["observations"] = terminal
+        if self.ssr_bidirectional:
+            payload["proprio_history"] = obs["policy"]["proprio_history"].clone()
         payload["terminated"] = terminated
         payload["truncated"] = truncated
         payload["episode_length"] = self.episode_length_buf.clone()

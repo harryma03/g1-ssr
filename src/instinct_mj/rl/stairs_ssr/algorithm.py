@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from .memory import masked_mean, memory_loss
 from .networks import ActorCritic, FootholdModel, MultiDiscriminator, Perception
 from .symmetry import Mirror
 
@@ -163,9 +164,7 @@ class SSRAlgorithm:
         x = flatten(batch["actor"])
         state = flatten(batch["state"])
         a = flatten(batch["action"])
-        obs = torch.cat((x, m.actor(x)))
-        states = torch.cat((state, m.critic(state)))
-        actions = torch.cat((a, m.action(a)))
+        n_original = len(x)
         returns = torch.cat((flatten(ret), flatten(mret)))
         values = torch.cat((flatten(batch["value"]), flatten(batch["mirror_value"])))
         advantages = torch.cat((flatten(adv), flatten(madv)))
@@ -194,32 +193,39 @@ class SSRAlgorithm:
         weighted = (advantages * w).sum(-1)
         # The mirrored behavior density is the pushforward of the ORIGINAL sampled policy.
         # Its log density equals the original logp under the signed permutation (|det M|=1).
-        old_logp = flatten(batch["logp"]).repeat(2)
+        old_logp = flatten(batch["logp"])
         has_teacher = "teacher_valid" in batch and bool(batch["teacher_valid"].any())
         if has_teacher:
-            targets = flatten(batch["teacher_action"])
-            teacher_mean = torch.cat((targets, m.action(targets)))
+            teacher_mean = flatten(batch["teacher_action"])
             teacher_valid = flatten(batch["teacher_valid"]).repeat(2)
-        old_mean = torch.cat((flatten(batch["mean"]), m.action(flatten(batch["mean"]))))
-        old_std = torch.cat(
-            (flatten(batch["std"]), flatten(batch["std"])[..., m.joint_index])
-        )
+        old_mean = flatten(batch["mean"])
+        old_std = flatten(batch["std"])
         metrics = {}
-        n = len(obs)
+        n = 2 * n_original
         size = math.ceil(n / cfg.mini_batches)
+        size = min(size, getattr(cfg, "ppo_max_samples", size))
         stats = []
         backward_losses = []
         for _ in range(cfg.epochs):
             for ids in torch.randperm(n, device=self.device).split(size):
-                dist = self.actor_critic.distribution(obs[ids])
-                logp = dist.log_prob(actions[ids]).sum(-1)
-                ratio = (logp - old_logp[ids]).exp()
+                indices = ids.remainder(n_original)
+                mirrored = ids >= n_original
+                obs_mb, state_mb, action_mb = x[indices], state[indices], a[indices]
+                mean_mb, std_mb = old_mean[indices], old_std[indices]
+                obs_mb[mirrored] = m.actor(obs_mb[mirrored])
+                state_mb[mirrored] = m.critic(state_mb[mirrored])
+                action_mb[mirrored] = m.action(action_mb[mirrored])
+                mean_mb[mirrored] = m.action(mean_mb[mirrored])
+                std_mb[mirrored] = std_mb[mirrored][..., m.joint_index]
+                dist = self.actor_critic.distribution(obs_mb)
+                logp = dist.log_prob(action_mb).sum(-1)
+                ratio = (logp - old_logp[indices]).exp()
                 surrogate = -torch.minimum(
                     ratio * weighted[ids],
                     ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * weighted[ids],
                 )
                 policy = surrogate.mean()
-                value = self.actor_critic.value(states[ids])
+                value = self.actor_critic.value(state_mb)
                 vclip = values[ids] + (value - values[ids]).clamp(-cfg.clip, cfg.clip)
                 value_error = torch.maximum(
                     (value - returns[ids]).square(), (vclip - returns[ids]).square()
@@ -228,27 +234,27 @@ class SSRAlgorithm:
                     mask = torch.stack((torch.ones_like(style_mask[ids]),
                                         torch.ones_like(style_mask[ids]), style_mask[ids]), -1)
                     value_error = value_error * mask
-                    backward = obs[ids, 6] < 0
+                    backward = obs_mb[:, 6] < 0
                     backward_losses.append((surrogate.detach() * backward).sum())
                 vloss = value_error.mean()
                 entropy = dist.entropy().sum(-1).mean()
                 loss = policy + cfg.value_coef * vloss - cfg.entropy_coef * entropy
                 if has_teacher:
-                    from .memory import masked_mean
-
-                    consistency = (dist.loc - teacher_mean[ids]).square().mean(-1)
+                    teacher_mb = teacher_mean[indices]
+                    teacher_mb[mirrored] = m.action(teacher_mb[mirrored])
+                    consistency = (dist.loc - teacher_mb).square().mean(-1)
                     loss = loss + cfg.teacher_coef * masked_mean(consistency, teacher_valid[ids])
                 with torch.no_grad():
                     kl_per_sample = (
-                        torch.log(dist.scale / old_std[ids])
-                        + (old_std[ids].square() + (old_mean[ids] - dist.loc).square())
+                        torch.log(dist.scale / std_mb)
+                        + (std_mb.square() + (mean_mb - dist.loc).square())
                         / (2 * dist.scale.square())
                         - 0.5
                     ).sum(-1)
                     # Mirrored behavior is a pushforward, not the old policy evaluated
                     # at the mirrored state. Its initial asymmetry must not collapse
                     # the learning rate before a single PPO update has occurred.
-                    original = ids < len(x)
+                    original = ~mirrored
                     kl = (
                         kl_per_sample[original].mean()
                         if original.any()
@@ -309,10 +315,17 @@ class SSRAlgorithm:
         t, n = batch["observation"].shape[:2]
         stats = []
         has_teacher = "teacher_valid" in batch and bool(batch["teacher_valid"].any())
+        # The critic stores the same velocity and height labels. Keep views so
+        # the rollout does not allocate three more full-size arrays for them.
+        sources = dict(batch)
+        if "state" in batch:
+            state = batch["state"]
+            sources.setdefault("velocity", state[..., 96:99])
+            sources.setdefault("hb", state[..., 119:299])
+            sources.setdefault("hf", state[..., 299:399])
+        env_batch = getattr(cfg, "prediction_env_batch", cfg.auxiliary_env_batch)
         for _ in range(cfg.auxiliary_epochs):
-            for ids in torch.randperm(n, device=self.device).split(
-                cfg.auxiliary_env_batch
-            ):
+            for ids in torch.randperm(n, device=self.device).split(env_batch):
                 h = batch["initial_hidden"][ids].detach()
                 chunk = getattr(cfg, "tbptt_steps", t)
                 for start in range(0, t, chunk):
@@ -337,7 +350,7 @@ class SSRAlgorithm:
                                 torch.cat((hist[:, -1], z, v), -1)
                             ))
                     target = {
-                        key: batch[key][start:stop, ids]
+                        key: sources[key][start:stop, ids]
                         for key in (
                             "hb",
                             "hf",
@@ -352,8 +365,6 @@ class SSRAlgorithm:
                         torch.stack(zs), torch.stack(lvs), torch.stack(vs), target, cfg
                     )
                     if rear_maps:
-                        from .memory import memory_loss
-
                         extra_loss, extra_parts = memory_loss(
                             torch.stack(rear_maps),
                             torch.stack(teacher_actions) if has_teacher else None,
@@ -399,7 +410,13 @@ class SSRAlgorithm:
         disc = self.discriminators
         metrics = {"AMP/valid_fraction": valid.float().mean().item()}
         if self.cfg.discriminator_replay_size > 0:
-            disc.push_replay(fake[valid], groups[valid])
+            # Only the newest replay_size items survive a FIFO insertion.
+            indices = valid.nonzero(as_tuple=False).flatten()
+            if len(indices) > disc.replay_size:
+                disc.replay_ptr.add_(len(indices) - disc.replay_size).remainder_(disc.replay_size)
+                indices = indices[-disc.replay_size:]
+            for ids in indices.split(4096):
+                disc.push_replay(fake[ids], groups[ids])
             metrics["AMP/replay_fraction"] = float(
                 disc.replay_mask.float().mean().item()
             )
@@ -409,8 +426,9 @@ class SSRAlgorithm:
                 continue
             # Normalize over real + current fake only (the replay is already normalized data's source,
             # so mixing it into the running statistics would double count stale batches).
-            disc.update_normalization(torch.cat((fake[selected], real[selected])), g)
-            replay = disc.sample_replay(g, len(selected))
+            for ids in selected.split(4096):
+                disc.update_normalization(torch.cat((fake[ids], real[ids])), g)
+            replay = disc.sample_replay(g, len(selected), max_samples=4096)
             losses = []
             for ids in selected[
                 torch.randperm(len(selected), device=self.device)
@@ -432,18 +450,28 @@ class SSRAlgorithm:
             metrics[f"AMP/discriminator_{g}"] = sum(losses) / len(losses)
         return metrics
 
-    def update(self, batch, targets):
+    def update(self, batch, targets, memory_snapshot=None):
         # Sanitise the stored rollout once. A single non-finite observation (physics blow-up on one
         # env) propagates into every branch and produced the "Non-finite prediction loss" crash.
         for key, value in batch.items():
-            if torch.is_tensor(value) and value.is_floating_point():
-                if not torch.isfinite(value).all():
-                    batch[key] = torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+            if not value.is_floating_point():
+                continue
+            if value.is_contiguous():
+                value.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+            else:
+                batch[key] = torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
         # No optimizer steps happen inside collection. PPO sees the exact stored actor inputs.
-        metrics = self.update_ppo(batch)
-        metrics.update(self.update_prediction(batch))
-        metrics.update(self.update_foothold(targets))
-        metrics.update(self.update_discriminators(batch))
+        metrics = {}
+        for phase, update, argument in (
+            ("ppo", self.update_ppo, batch),
+            ("prediction", self.update_prediction, batch),
+            ("foothold", self.update_foothold, targets),
+            ("discriminators", self.update_discriminators, batch),
+        ):
+            metrics.update(update(argument))
+            self.optimizers[phase].zero_grad(set_to_none=True)
+            if memory_snapshot is not None:
+                memory_snapshot(phase)
         skipped = getattr(self, "skipped", {})
         for key, count in skipped.items():
             metrics[f"Train/skipped_{key}"] = float(count)
