@@ -5,6 +5,8 @@ import os
 import torch
 from torch.nn import functional as F
 
+from .config import TERRAIN_SHAPE, TERRAIN_X_RANGE, TERRAIN_Y_RANGE
+
 from instinct_mj.rl.supermimic.terrain import MISS_HEIGHT, load_or_build_heightmap
 
 
@@ -47,6 +49,7 @@ class TerrainGeometry:
         )
         self.foot_offsets = torch.stack((x, y), -1).reshape(-1, 2)
         self._rear_offsets = {}
+        self._local_offsets = {}
         # 3x3 Gauss-Hermite quadrature for N(0,I), normalized product weights.
         q = torch.tensor([-(3**0.5), 0.0, 3**0.5], device=device)
         w = torch.tensor([1 / 6, 2 / 3, 1 / 6], device=device)
@@ -93,6 +96,19 @@ class TerrainGeometry:
             )
             self._rear_offsets[shape] = torch.stack((x, y), -1).flatten(0, 1)
         return self._rear_offsets[shape]
+
+    def local_map(self, root, yaw):
+        if TERRAIN_SHAPE not in self._local_offsets:
+            x, y = torch.meshgrid(
+                torch.linspace(*TERRAIN_X_RANGE, TERRAIN_SHAPE[0], device=root.device),
+                torch.linspace(*TERRAIN_Y_RANGE, TERRAIN_SHAPE[1], device=root.device),
+                indexing="ij",
+            )
+            self._local_offsets[TERRAIN_SHAPE] = torch.stack((x, y), -1).flatten(0, 1)
+        offsets = self._local_offsets[TERRAIN_SHAPE]
+        xy = root[:, None, :2] + rotate_xy(offsets, yaw[:, None])
+        height, valid = self.sample(xy)
+        return torch.where(valid, height - root[:, 2, None], 0), valid, xy
 
     def rear_labels(self, root, yaw, shape):
         offsets = self.rear_offsets(shape)

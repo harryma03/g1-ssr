@@ -13,14 +13,27 @@ class StairsSSREnv(InstinctRlEnv):
     def __init__(self, cfg, device, **kwargs):
         cfg.auto_reset = False
         super().__init__(cfg, device, **kwargs)
+        self.unified_terrain = cfg.observations["critic"].terms["state"].params.get("unified_terrain", False)
+        self.flat_backward_reference = self.unified_terrain and any(
+            buffer.group_index("flat_backward") >= 0
+            for buffer in self.scene["motion_reference"].motion_buffers.values()
+        )
         if self.action_manager.total_action_dim != 29:
             raise ValueError("SSR task requires 29 G1 action joints")
 
     def ssr_state(self):
         p = mdp.physical(self, include_privileged=False)
-        labels = geometry(self).labels(p["root"], p["yaw"], p["sole"], p["foot_yaw"])
-        p.update(hb_valid=labels["hb_valid"], hf_valid=labels["hf_valid"])
-        p["groups"] = mdp.terrain_disc_groups(self)   # 0 = flat, 1 = stairs (merged)
+        geom = geometry(self)
+        if self.unified_terrain:
+            _, valid = geom.patch(p["sole"], p["foot_yaw"], geom.foot_offsets)
+            p["hf_valid"] = valid.flatten(1)
+        else:
+            labels = geom.labels(p["root"], p["yaw"], p["sole"], p["foot_yaw"])
+            p.update(hb_valid=labels["hb_valid"], hf_valid=labels["hf_valid"])
+        p["groups"] = mdp.terrain_disc_groups(self)
+        if self.flat_backward_reference:
+            command = self.command_manager.get_term("base_velocity").vel_command_b[:, 0]
+            p["groups"] = torch.where((p["groups"] == 0) & (command < 0), 2, p["groups"])
         p["levels"] = self.scene.terrain.terrain_levels
         return {k: v.detach().clone() for k, v in p.items()}
 
@@ -59,6 +72,8 @@ class StairsSSREnv(InstinctRlEnv):
         }
         if self.ssr_bidirectional:
             payload["proprio_history"] = obs["policy"]["proprio_history"].clone()
+        if self.unified_terrain:
+            payload["amp_valid"] = obs["amp_valid"]["valid"].flatten().clone()
         payload["terminated"] = terminated
         payload["truncated"] = truncated
         payload["episode_length"] = self.episode_length_buf.clone()
@@ -146,6 +161,8 @@ class BidirectionalStairsSSREnv(StairsSSREnv):
 
     def capture_terminal(self, payload):
         command = self.command_manager.get_term("base_velocity")
+        if "route_completed" in self.termination_manager.active_terms:
+            payload["route_completed"] = self.termination_manager.get_term("route_completed").clone() & ~payload["terminated"]
         if getattr(command, "curriculum", None) is None:
             return
         for name in ("phase", "progress", "furthest", "lateral", "difficulty", "steps",

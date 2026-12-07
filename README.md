@@ -25,39 +25,26 @@ uv run --locked --python 3.11 python -c 'import torch; assert torch.cuda.is_avai
 
 ## 训练双向 SSR
 
-用 4096 个环境启动短 PPO rollout 与独立 GRU 序列训练。PPO 每 32 步更新，辅助学习器每 128 步采样 512 条序列，每组最多 32 条。序列前 16 步用于 burn-in，之后每 32 步截断反传，episode 边界重置 hidden。
+专用训练入口默认从零训练统一前后地图。Actor 使用 179 维输入，包括当前本体 96、三个 SSR latent 各 16、估计速度 3 和地形记忆 latent 32。Critic 和 Foothold Model 使用 461 维特权状态，包括物理状态 119、统一地图 242 和双足地图 100。真值地图只进入特权和监督路径。
 
 ```bash
 MUJOCO_GL=egl INSTINCT_SSR_PROFILE_DETAIL=1 uv run --locked --python 3.11 \
   python scripts/stairs/train_bidirectional_ssr.py \
   --mode scratch --num-envs 4096 --seed 42 --device cuda:0 \
-  --ppo-rollout-steps 32 --memory-sequence-length 128 \
-  --memory-sequences-per-update 512 --memory-micro-batch 32 --memory-burn-in-steps 16 \
-  --episode-length-s 30 --gru-hidden-dim 256 --rear-latent-dim 32 \
-  --rear-map-shape 19 11 --rear-map-coef 2.0 --auxiliary-env-batch 256 \
-  --solver-iterations 20 --ls-iterations 40 --max-iterations 12
+  --ppo-rollout-steps 32 --memory-sequence-length 128 --memory-burn-in-steps 16 \
+  --memory-sequences-per-update 512 --memory-micro-batch 8 --memory-update-interval 4 \
+  --episode-length-s 30 --solver-iterations 20 --ls-iterations 40 --max-iterations 30000
 ```
 
-该命令用于对照实验 C，累计 1,572,864 个环境交互。用下列相同交互预算测量 A 和 B。三组均使用 seed 42。在同一块 GPU 上依次运行，汇总各轮总耗时后计算综合 FPS。TensorBoard 中的 `Profile/rollout_env_steps_per_s` 包含策略推理和采样，物理步进时间见 `Profile/physics_step_cuda_s`。
+首次辅助更新出现在第 5 轮 PPO，之后默认每 4 轮更新。每条序列有 16 步 burn-in 和 128 步连续反传。一个完整辅助批次有 64 个 micro-batch，默认每个 micro-batch 执行一次辅助 optimizer step。设置 `--max-iterations 13` 可采集至少三次辅助更新的计时。TensorBoard 记录实际 TBPTT 步数、有效监督、前后地图 RMSE、GRU 梯度以及 CUDA 时间和显存。
 
 ```bash
-MUJOCO_GL=egl INSTINCT_SSR_PROFILE_DETAIL=1 uv run --locked --python 3.11 \
-  instinct-train Instinct-stairs-Teleop-PPO-G1-V0 \
-  --num-envs 4096 --device cuda:0 --agent.seed 42 --agent.num-steps-per-env 24 \
-  --env.episode-length-s 30 --env.sim.mujoco.iterations 20 \
-  --env.sim.mujoco.ls-iterations 40 --agent.max-iterations 16
-
-MUJOCO_GL=egl INSTINCT_SSR_PROFILE_DETAIL=1 uv run --locked --python 3.11 \
+MUJOCO_GL=egl uv run --locked --python 3.11 \
   python scripts/stairs/train_bidirectional_ssr.py \
-  --mode scratch --num-envs 4096 --seed 42 --device cuda:0 \
-  --num-steps-per-env 128 --episode-length-s 30 --gru-hidden-dim 256 \
-  --rear-latent-dim 32 --rear-map-shape 19 11 --rear-map-coef 2.0 \
-  --auxiliary-env-batch 256 --solver-iterations 20 --ls-iterations 40 --max-iterations 3
+  --mode resume --checkpoint /path/to/run/last.pt --max-iterations 30000 --device cuda:0
 ```
 
-C 的 512 条分层样本优先覆盖有可见后方标签的窗口。使用 `Prediction/rear_supervised_pixels` 和 `Prediction/rear_supervised_frames` 核对有效监督量。若要先验证与 B 等量的辅助训练，可将 C 改为 `--memory-sequences-per-update 4096 --memory-burn-in-steps 0`。沿用 B 的 30,000 轮交互预算时，C 的累计目标为 120,000 轮。
-
-双向日志和权重写入 `logs/instinct_rl/g1_stairs_bidirectional_ssr/`。使用 `--mode resume --checkpoint /path/to/run/last.pt` 恢复，`--max-iterations` 表示累计目标。续训从新环境状态开始累积辅助窗口，沿用 checkpoint 的课程进度和序列配置。已有原版训练权重时，可用 `--mode pretrained --checkpoint /path/to/ssr.pt` 初始化。
+续训沿用 checkpoint 的网络和序列配置，从新环境状态重新积累辅助窗口。原版 SSR 任务及已有旧双向 checkpoint 保留原训练合同。若需从零复现旧双向训练，在命令中加 `--legacy-training`。统一地图 checkpoint 面向训练恢复。
 
 终端默认每轮打印 task、foothold、style reward 和 FPS。该轮结束的 episode 还会打印各 reward 项的累计值均值。可用 `--log-interval 10` 每 10 轮打印一次，或在启动命令末尾加 `2>&1 | tee ssr-train.log` 保存终端输出。
 

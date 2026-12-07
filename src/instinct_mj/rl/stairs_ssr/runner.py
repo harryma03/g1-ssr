@@ -64,7 +64,7 @@ class StairsSSRRunner:
         amp_dim = self.cfg.amp_frame_dim * self.cfg.amp_history
         expected = {
             "policy": 2064,
-            "critic": 399,
+            "critic": getattr(self.cfg, "critic_dim", 399),
             "amp_policy": amp_dim,       # (s_t, s_t+1) body-state pair
             "amp_reference": amp_dim,
             "amp_valid": 1,
@@ -167,7 +167,7 @@ class StairsSSRRunner:
         done = done.bool()
         self.complete_rollout_labels(additional, terminal, done, rs)
         reward[:, -1] = rs * scale
-        terminated = terminal["terminated"]
+        terminated = terminal["terminated"] | terminal.get("route_completed", torch.zeros_like(done))
         if self.base.cfg.is_finite_horizon:
             terminated = terminated | terminal["truncated"]
         if "ssr_episode_log" in extras:
@@ -188,8 +188,12 @@ class StairsSSRRunner:
                 < self.cfg.support_height_tolerance
             )
         ).any(-1)
+        contact_boundary = done
+        if getattr(self.cfg, "unified_terrain", False):
+            next_command = terminal["proprio_history"].reshape(self.env.num_envs, 8, 96)[:, -1, 6]
+            contact_boundary = done | (actor[:, 6].sign() != next_command.sign())
         self.targets.observe(
-            terminal["sole"][..., :2], terminal["contact"], support, done
+            terminal["sole"][..., :2], terminal["contact"], support, contact_boundary
         )
         self.hidden = h.detach().masked_fill(done[:, None], 0)
         record = {
@@ -212,12 +216,12 @@ class StairsSSRRunner:
             "next_valid": ~done,
             "velocity": critic_obs[:, 96:99],
             "hb": critic_obs[:, 119:299],
-            "hf": critic_obs[:, 299:399],
+            "hf": critic_obs[:, -100:],
             "amp_policy": amp,
             "amp_reference": reference,
             "amp_valid": amp_valid,
             "groups": data["groups"],
-            "hb_valid": data["hb_valid"],
+            **({"hb_valid": data["hb_valid"]} if "hb_valid" in data else {}),
             "hf_valid": data["hf_valid"],
             **additional,
         }
@@ -394,6 +398,17 @@ class StairsSSRRunner:
                     )
                     if episode_rewards:
                         print(f"[SSR] iter {iteration + 1} episode_reward_sums {episode_rewards}", flush=True)
+                    if "Prediction/terrain_reconstruction_loss" in metrics:
+                        prediction_log = " ".join(
+                            f"{key}={metrics[f'Prediction/{key}']:.5g}"
+                            for key in (
+                                "terrain_reconstruction_loss", "front_map_rmse", "rear_map_rmse",
+                                "history_visible_rear_map_rmse", "tbptt_steps", "sequences",
+                                "micro_batches", "optimizer_steps", "gru_gradient_norm",
+                            )
+                            if f"Prediction/{key}" in metrics
+                        )
+                        print(f"[SSR] iter {iteration + 1} prediction {prediction_log}", flush=True)
                 if (
                     self.log_dir
                     and (iteration + 1) % int(self.train_cfg.get("save_interval", 1000))

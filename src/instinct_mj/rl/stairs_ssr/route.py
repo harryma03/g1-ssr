@@ -13,6 +13,11 @@ def forward_style_pair(previous_vx, vx):
     return (previous_vx > 0) & (vx > 0)
 
 
+def bidirectional_style_pair(previous_vx, vx, flat, reference_valid):
+    backward = (previous_vx < 0) & (vx < 0) & flat
+    return (forward_style_pair(previous_vx, vx) | backward) & reference_valid
+
+
 def next_phase(phase, time, progress, outward, forward_seconds, hold_seconds,
                lateral, random_turn):
     turn = progress >= outward

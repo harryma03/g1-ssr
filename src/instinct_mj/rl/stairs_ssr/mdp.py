@@ -127,9 +127,16 @@ def physical(env, *, include_privileged=True):
     return state
 
 
-def privileged(env):
+def privileged(env, unified_terrain=False):
     p = physical(env)
-    g = geometry(env).labels(p["root"], p["yaw"], p["sole"], p["foot_yaw"])
+    geom = geometry(env)
+    if unified_terrain:
+        body, _, _ = geom.local_map(p["root"], p["yaw"])
+        foot, valid = geom.patch(p["sole"], p["foot_yaw"], geom.foot_offsets)
+        foot = torch.where(valid, foot - p["sole"][..., 2, None], 0).flatten(1)
+    else:
+        g = geom.labels(p["root"], p["yaw"], p["sole"], p["foot_yaw"])
+        body, foot = g["hb"], g["hf"]
     x = torch.cat(
         (
             proprio(env),
@@ -138,12 +145,12 @@ def privileged(env):
             p["contact"].float(),
             p["hands_pos"].flatten(1),
             p["feet_pos"].flatten(1),
-            g["hb"],
-            g["hf"],
+            body,
+            foot,
         ),
         -1,
     )
-    if x.shape[-1] != 399:
+    if x.shape[-1] != (461 if unified_terrain else 399):
         raise ValueError(f"Unexpected critic dimension {x.shape}")
     return x
 

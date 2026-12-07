@@ -6,7 +6,7 @@ import torch
 
 from instinct_mj.tasks.parkour.mdp.commands.pose_velocity_command import PoseVelocityCommand
 
-from .route import BACKWARD, FORWARD, next_phase
+from .route import BACKWARD, FINISH, FORWARD, next_phase
 from .terrain import geometry
 
 
@@ -47,6 +47,9 @@ class BidirectionalPoseVelocityCommand(PoseVelocityCommand):
         steps = torch.full_like(rank, manager.backward_steps)
         earlier = (rank.remainder(5) == 0) & (manager.backward_steps > 2)
         steps = torch.where(earlier, 1 + rank.remainder(2), steps)
+        if manager.unified and manager.difficulty == 0:
+            stairs = rank >= math.ceil(0.70 * self.num_envs)
+            steps = torch.ones_like(steps)
         self.steps[ids] = torch.where(stairs, steps, 0)
         direction = (rank // 2).remainder(2)
         column_base = 3 if manager.difficulty < 4 else 5
@@ -75,11 +78,19 @@ class BidirectionalPoseVelocityCommand(PoseVelocityCommand):
                       self.treads_out, self.treads_back, self.edge_direction):
             value[ids] = 0
         draw = lambda: torch.rand(len(ids), device=self.device)
-        self.forward_speed[ids] = 0.3 + 0.4 * draw()
-        if manager.stage == 0:
+        if manager.unified:
+            f0, f1 = manager.cfg.forward_velocity_range
+            b0, b1 = manager.cfg.backward_velocity_range
+            h0, h1 = manager.cfg.hold_duration_range
+            self.forward_speed[ids] = f0 + (f1 - f0) * draw()
+            self.backward_speed[ids] = -(b0 + (b1 - b0) * draw())
+            self.hold_seconds[ids] = h0 + (h1 - h0) * draw()
+        elif manager.stage == 0:
+            self.forward_speed[ids] = 0.3 + 0.4 * draw()
             self.backward_speed[ids] = 0
             self.hold_seconds[ids] = 0
         else:
+            self.forward_speed[ids] = 0.3 + 0.4 * draw()
             self.backward_speed[ids] = manager.backward_speed
             self.hold_seconds[ids] = manager.cfg.hold_max_s[manager.stage - 1]
             if manager.stage == 4:
@@ -87,6 +98,12 @@ class BidirectionalPoseVelocityCommand(PoseVelocityCommand):
                 self.hold_seconds[ids] *= draw()
         self.forward_seconds[ids] = 3.0 + 3.0 * draw()
         self.outward[ids] = 0.65 + 0.20 * draw()
+        if manager.unified:
+            # Budget the return using the slower direction and leave time for acceleration.
+            travel_time = self._env.cfg.episode_length_s - self.hold_seconds[ids] - 3.0
+            self.outward[ids] = self.outward[ids].minimum(
+                travel_time / (self.forward_speed[ids].reciprocal() + self.backward_speed[ids].reciprocal())
+            )
 
     def _initialize_routes(self, ids):
         root = self.robot.data.root_link_pos_w[ids, :2]
@@ -127,6 +144,14 @@ class BidirectionalPoseVelocityCommand(PoseVelocityCommand):
         self.outward[ids] = torch.where(
             self.steps[ids] == 0, self.outward[ids], (goal + 0.10 + extra).clamp_max(3.75)
         )
+        if self.curriculum.unified:
+            # Slow reverse commands on long routes would run into the episode time limit.
+            travel_time = (self._env.cfg.episode_length_s - self.hold_seconds[ids] - 3.0
+                           - self.outward[ids] / self.forward_speed[ids])
+            needed = self.outward[ids] / travel_time.clamp_min(1.0)
+            self.backward_speed[ids] = self.backward_speed[ids].maximum(needed).clamp_max(
+                -self.curriculum.cfg.backward_velocity_range[0]
+            )
         self.initialized[ids] = True
 
     def _update_command(self, env_ids=None):
@@ -163,16 +188,39 @@ class BidirectionalPoseVelocityCommand(PoseVelocityCommand):
                 (self.difficulty == 6) & (self.treads_out >= self.steps),
             )
             self.phase[:] = torch.where(active, updated, prior)
-            self.time[active & (prior != self.phase)] = 0
+            changed = active & (prior != self.phase)
+            self.time[changed] = 0
+            if self.curriculum.unified and self._env.flat_backward_reference:
+                self._switch_flat_reference(changed & (self.phase == BACKWARD) & (self.column == 0))
         vx = torch.where(self.phase == FORWARD, self.forward_speed, 0)
         vx = torch.where(self.phase == BACKWARD, -self.backward_speed, vx)
         moving = (self.phase == FORWARD) | (self.phase == BACKWARD)
         error = heading - yaw
         vy = (-1.5 * self.lateral + vx * error.sin()).clamp(-0.25, 0.25) * moving
-        yaw_rate = (2 * torch.atan2(error.sin(), error.cos())).clamp(-1.2, 1.2) * moving
+        steer = self.phase != FINISH if self.curriculum.unified else moving
+        yaw_rate = (2 * torch.atan2(error.sin(), error.cos())).clamp(-1.2, 1.2) * steer
         command = torch.stack((vx, vy, yaw_rate), -1)
         self.vel_command_b[:] = torch.where(active[:, None], command, self.vel_command_b)
         self.vel_command_b[:, 0] = torch.where(active, vx, self.vel_command_b[:, 0].clamp_min(0))
+
+    def _switch_flat_reference(self, mask):
+        ids = mask.nonzero().flatten()
+        if not ids.numel():
+            return
+        reference = self._env.scene["motion_reference"]
+        for buffer in reference.motion_buffers.values():
+            group = buffer.group_index("flat_backward")
+            if group >= 0:
+                buffer.set_env_motion_group(ids, torch.full_like(ids, group))
+        reference.reset(ids)
+
+
+def route_completed(env):
+    command = env.command_manager.get_term("base_velocity")
+    return (
+        ~command.forward_only & (command.phase == FINISH)
+        & (command.treads_out >= command.steps) & (command.treads_back >= command.steps)
+    )
 
 
 def bidirectional_terrain_curriculum(env, env_ids, **params):

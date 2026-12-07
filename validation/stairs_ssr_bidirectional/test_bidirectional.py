@@ -27,7 +27,8 @@ from instinct_mj.rl.stairs_ssr.curriculum import BidirectionalCurriculumCfg, Bid
 from instinct_mj.rl.stairs_ssr.memory import edge_totals
 from instinct_mj.rl.stairs_ssr.runner import StairsSSRRunner
 from instinct_mj.rl.stairs_ssr.route import (
-    BACKWARD, FINISH, FORWARD, HOLD, command_direction, forward_style_pair, next_phase,
+    BACKWARD, FINISH, FORWARD, HOLD, bidirectional_style_pair, command_direction,
+    forward_style_pair, next_phase,
 )
 from instinct_mj.rl.stairs_ssr.symmetry import swap_index
 from instinct_mj.rl.stairs_ssr.terrain import TerrainGeometry
@@ -233,7 +234,7 @@ class BidirectionalTests(unittest.TestCase):
                     raise AssertionError(task)
                 return Config()
 
-        scratch = launcher.training_config(launcher.parse_args([]), Config)
+        scratch = launcher.training_config(launcher.parse_args(["--legacy-training"]), Config)
         self.assertEqual(scratch.agent.ssr_mode, "scratch")
         self.assertIsNone(scratch.agent.ssr_checkpoint)
         self.assertEqual(scratch.num_envs, 4096)
@@ -356,6 +357,75 @@ class BidirectionalTests(unittest.TestCase):
         torch.testing.assert_close(batch["teacher_action"][2:], latest["teacher_action"])
         self.assertEqual(buffer.steps, 0)
         self.assertEqual(buffer.fragments, [])
+
+    def test_unified_window_replays_16_context_and_128_training_steps(self):
+        from instinct_mj.rl.stairs_ssr.sequence_buffer import AuxiliarySequences
+
+        buffer = AuxiliarySequences(144, 2, 16, update_interval=4)
+        windows = []
+        for start in range(0, 288, 32):
+            ticks = torch.arange(start, start + 32)[:, None].expand(-1, 2)
+            mask = torch.ones(32, 2, 1, dtype=torch.bool)
+            window = buffer.append({
+                "observation": ticks[..., None].float(), "done": ticks == 100,
+                "initial_hidden": torch.full((2, 1), float(start)),
+                "actor": torch.zeros(32, 2, 179), "state": torch.zeros(32, 2, 461),
+                "rear_valid": mask, "rear_covered": mask,
+                "terrain_class": torch.zeros_like(ticks),
+            })
+            if window is not None:
+                windows.append(window)
+        self.assertEqual(len(windows), 2)
+        for start, window in zip((0, 128), windows):
+            torch.testing.assert_close(window["observation"][16:, 0, 0],
+                                       torch.arange(start + 16, start + 144).float())
+            self.assertEqual(window["initial_hidden"][0, 0].item(), start)
+        self.assertTrue(windows[0]["done"][100].all())
+
+    def test_unified_map_and_full_window_gradient(self):
+        cfg = BidirectionalSSRConfig(unified_terrain=True, rear_map_shape=(22, 11), tbptt_steps=128)
+        alg = SSRAlgorithm(joint_names(), cfg, "cpu")
+        g = TerrainGeometry(torch.zeros(200, 200), -2.5, -2.5)
+        height, valid, xy = g.local_map(torch.tensor([[0., 0., 0.8]]), torch.zeros(1))
+        self.assertEqual(tuple(height.shape), (1, 242))
+        self.assertTrue(valid.all())
+        torch.testing.assert_close(height, torch.full((1, 242), -0.8))
+        torch.testing.assert_close(xy[0, [0, -1]], torch.tensor([[-0.9, -0.5], [1.2, 0.5]]))
+        state = torch.randn(2, 461)
+        torch.testing.assert_close(alg.mirror.critic(alg.mirror.critic(state)), state)
+        self.assertEqual(alg.actor_critic.value(state).shape, (2, 3))
+        self.assertEqual(alg.foothold(state, torch.zeros(2, 29))[0].shape, (2, 2, 2))
+        features = torch.randn(128, 2, 256, requires_grad=True)
+        reset = torch.zeros(128, 2, dtype=torch.bool)
+        reset[64, 1] = True
+        hidden = alg.perception.gru.forward_sequence(features, torch.zeros(2, 256), reset)
+        prediction = alg.perception.decode_terrain(hidden[-1])
+        grad, = torch.autograd.grad(prediction.square().mean(), (features,))
+        self.assertGreater(torch.count_nonzero(grad[0, 0]).item(), 0)
+        self.assertEqual(torch.count_nonzero(grad[:64, 1]).item(), 0)
+
+    def test_reverse_style_requires_matching_reference_and_phase(self):
+        previous = torch.tensor([-.2, -.2, -.2, .4, .4, 0.])
+        current = torch.tensor([-.2, -.2, -.2, -.2, .4, .4])
+        flat = torch.tensor([True, False, True, True, False, True])
+        valid = torch.tensor([True, True, False, True, True, True])
+        self.assertEqual(bidirectional_style_pair(previous, current, flat, valid).tolist(),
+                         [True, False, False, False, True, False])
+
+    def test_unified_foothold_replay_preserves_signed_backward_target(self):
+        from instinct_mj.rl.stairs_ssr.foothold import ContactTargets
+
+        cfg = BidirectionalSSRConfig(unified_terrain=True, rear_map_shape=(22, 11))
+        targets = ContactTargets(1, cfg, "cpu")
+        targets.add_queries(torch.zeros(1, 461), torch.zeros(1, 29), torch.zeros(1, 3),
+                            torch.zeros(1), torch.tensor([[False, True]]))
+        for _ in range(cfg.contact_confirm_steps):
+            targets.observe(torch.tensor([[[-0.25, 0.1], [0.1, 0.]]]),
+                            torch.ones(1, 2, dtype=torch.bool), torch.ones(1, 2, dtype=torch.bool),
+                            torch.zeros(1, dtype=torch.bool))
+        state, action, foot, xy = targets.sample(1)
+        self.assertEqual((state.shape[-1], action.shape[-1], foot.item()), (461, 29, 0))
+        torch.testing.assert_close(xy, torch.tensor([[-0.25, 0.1]]))
 
     def test_ppo_and_prediction_update_with_finite_gradients(self):
         alg = algorithm()

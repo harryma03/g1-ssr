@@ -42,15 +42,18 @@ class SSRAlgorithm:
         self.cfg, self.device = cfg, torch.device(device)
         self.mirror = Mirror(joint_names).to(device)
         rear_dim = getattr(cfg, "rear_latent_dim", 0)
+        self.unified_terrain = getattr(cfg, "unified_terrain", False)
+        critic_dim = getattr(cfg, "critic_dim", 399)
         self.perception = Perception(
             self.mirror, getattr(cfg, "gru_hidden_dim", 256), rear_dim,
-            getattr(cfg, "rear_map_shape", (19, 11)),
+            getattr(cfg, "rear_map_shape", (19, 11)), self.unified_terrain,
         ).to(device)
         self.actor_critic = ActorCritic(
-            cfg.initial_std, num_experts=cfg.moe_num_experts, rear_dim=rear_dim
+            cfg.initial_std, num_experts=cfg.moe_num_experts, rear_dim=rear_dim,
+            critic_dim=critic_dim, unified_terrain=self.unified_terrain
         ).to(device)
         self.foothold = FootholdModel(
-            cfg.foothold_sigma_min, cfg.foothold_sigma_max
+            cfg.foothold_sigma_min, cfg.foothold_sigma_max, critic_dim
         ).to(device)
         self.discriminators = MultiDiscriminator(
             num_groups=cfg.amp_num_groups,
@@ -328,7 +331,7 @@ class SSRAlgorithm:
         return metrics
 
     def rear_prediction_loss(self, states, teacher_actions, batch, ids, steps):
-        rear_maps = self.perception.rear_decoder(self.perception.rear_head(states))
+        rear_maps = self.perception.decode_terrain(states)
         return memory_loss(rear_maps, teacher_actions, batch, ids, self.cfg, steps)
 
     def update_prediction(self, batch):
@@ -342,8 +345,9 @@ class SSRAlgorithm:
         if "state" in batch:
             state = batch["state"]
             sources.setdefault("velocity", state[..., 96:99])
-            sources.setdefault("hb", state[..., 119:299])
-            sources.setdefault("hf", state[..., 299:399])
+            if not self.unified_terrain:
+                sources.setdefault("hb", state[..., 119:299])
+            sources.setdefault("hf", state[..., -100:])
         env_batch = getattr(self, "memory_micro_batch", getattr(cfg, "prediction_env_batch", cfg.auxiliary_env_batch))
         burn_in = batch.get("burn_in", 0)
         observations = batch["observation"]
@@ -410,17 +414,12 @@ class SSRAlgorithm:
                             vs.append(v)
                             lvs.append(lv)
                         zs, vs, lvs = torch.stack(zs), torch.stack(vs), torch.stack(lvs)
+                    target_keys = ("hf", "hf_valid", "next_proprio", "next_valid", "velocity")
+                    if not self.unified_terrain:
+                        target_keys += ("hb", "hb_valid")
                     target = {
                         key: sources[key][start:stop, ids]
-                        for key in (
-                            "hb",
-                            "hf",
-                            "hb_valid",
-                            "hf_valid",
-                            "next_proprio",
-                            "next_valid",
-                            "velocity",
-                        )
+                        for key in target_keys
                     }
                     loss, parts = self.perception.prediction_loss(
                         zs, lvs, vs, target, cfg
@@ -445,7 +444,7 @@ class SSRAlgorithm:
                         rear_grad = torch.linalg.vector_norm(torch.stack([g.norm() for g in grads])).detach()
                     if self._step(loss, "prediction", self.perception):
                         updates += 1
-                        if profile_gradients:
+                        if profile_gradients or self.unified_terrain:
                             gru_norms.append(torch.linalg.vector_norm(torch.stack([
                                 p.grad.detach().norm() for p in self.perception.gru.parameters()
                                 if p.grad is not None
@@ -462,6 +461,8 @@ class SSRAlgorithm:
             }
         metrics.update({
             "Prediction/update_batches": 1,
+            "Prediction/tbptt_steps": min(t - burn_in, getattr(cfg, "tbptt_steps", t)),
+            "Prediction/micro_batches": math.ceil(n / env_batch) * cfg.auxiliary_epochs,
             "Prediction/sequences": sequences,
             "Prediction/frames": sequences * (t - burn_in),
             "Prediction/burn_in_frames": sequences * burn_in,
@@ -476,7 +477,8 @@ class SSRAlgorithm:
         for field, name in (("hb_valid", "base_supervised_pixels"),
                             ("hf_valid", "foot_supervised_pixels"),
                             ("next_valid", "next_proprio_supervised_frames")):
-            metrics["Prediction/" + name] = sources[field][burn_in:].sum().item() * cfg.auxiliary_epochs
+            if field in sources:
+                metrics["Prediction/" + name] = sources[field][burn_in:].sum().item() * cfg.auxiliary_epochs
         if gru_norms:
             metrics["Prediction/gru_gradient_norm"] = torch.stack(gru_norms).mean().item()
         if rear_grad is not None:
@@ -537,6 +539,7 @@ class SSRAlgorithm:
             if replay is not None:
                 replay = disc.normalize(replay, g).detach()
             losses = []
+            accuracy = []
             for ids in selected[
                 torch.randperm(len(selected), device=self.device)
             ].split(max(1, math.ceil(len(selected) / minibatches))):
@@ -554,7 +557,9 @@ class SSRAlgorithm:
                 )
                 updates += self._step(loss, "discriminators", disc)
                 losses.append(loss.detach().item())
+                accuracy.append(0.5 * ((rp.detach() > 0).float().mean() + (fp.detach() < 0).float().mean()))
             metrics[f"AMP/discriminator_{g}"] = sum(losses) / len(losses)
+            metrics[f"AMP/discriminator_accuracy_{g}"] = torch.stack(accuracy).mean().item()
         metrics["AMP/optimizer_steps"] = updates
         return metrics
 

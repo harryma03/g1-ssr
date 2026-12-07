@@ -4,51 +4,64 @@ import torch
 
 
 class AuxiliarySequences:
-    def __init__(self, length, sample_count, burn_in):
+    def __init__(self, length, sample_count, burn_in, *, update_interval=None):
         self.length = length
         self.sample_count = sample_count
         self.burn_in = burn_in
+        self.update_interval = update_interval
         self.fragments = []
         self.clear()
 
     def clear(self):
         self.fragments.clear()
+        self.hidden_starts = []
         self.steps = 0
-        self.initial_hidden = None
+        self.rollouts_since_update = 0
 
     def append(self, batch):
-        if not self.fragments:
-            self.initial_hidden = batch["initial_hidden"].cpu()
         fields = (
             "observation", "done", "next_proprio", "next_valid", "hb_valid",
             "hf_valid", "rear", "rear_valid", "rear_covered", "teacher_valid",
-            "teacher_action", "terrain_class",
+            "teacher_action", "terrain_class", "terrain_current",
         )
         fragment = {key: batch[key].cpu() for key in fields if key in batch}
         fragment["actor"] = batch["actor"][..., :7].contiguous().cpu()
         state = batch["state"]
         fragment["velocity"] = state[..., 96:99].contiguous().cpu()
-        fragment["hb"] = state[..., 119:299].contiguous().cpu()
-        fragment["hf"] = state[..., 299:399].contiguous().cpu()
+        if "hb_valid" in batch:
+            fragment["hb"] = state[..., 119:299].contiguous().cpu()
+        fragment["hf"] = state[..., -100:].contiguous().cpu()
+        self.hidden_starts.append(batch["initial_hidden"].cpu())
         self.fragments.append(fragment)
         self.steps += len(fragment["done"])
-        if self.steps < self.length:
+        self.rollouts_since_update += 1
+        while self.steps - len(self.fragments[0]["done"]) >= self.length:
+            self.steps -= len(self.fragments.pop(0)["done"])
+            self.hidden_starts.pop(0)
+        if self.steps < self.length or (
+            self.update_interval is not None and self.rollouts_since_update < self.update_interval
+        ):
             return None
-        if self.steps != self.length:
-            raise RuntimeError("Auxiliary sequence length must be a multiple of PPO rollout steps")
+        parts = []
+        remaining = self.length
+        for fragment in self.fragments:
+            parts.append({key: value[:remaining] for key, value in fragment.items()})
+            remaining -= len(parts[-1]["done"])
+            if remaining == 0:
+                break
 
-        ids = self._sample()
-        first = self.fragments[0]
-        keys = set(first).intersection(*(set(fragment) for fragment in self.fragments))
+        ids = self._sample(parts)
+        first = parts[0]
+        keys = set(first).intersection(*(set(fragment) for fragment in parts))
         result = {
-            key: torch.cat([fragment[key][:, ids] for fragment in self.fragments])
+            key: torch.cat([fragment[key][:, ids] for fragment in parts])
             for key in sorted(keys - {"terrain_class", "teacher_action", "teacher_valid"})
         }
-        teacher = next((part["teacher_action"] for part in self.fragments
+        teacher = next((part["teacher_action"] for part in parts
                         if "teacher_action" in part), None)
         if teacher is not None:
             actions, masks = [], []
-            for part in self.fragments:
+            for part in parts:
                 if "teacher_action" in part:
                     actions.append(part["teacher_action"][:, ids])
                     masks.append(part["teacher_valid"][:, ids])
@@ -58,17 +71,20 @@ class AuxiliarySequences:
                     masks.append(part["done"].new_zeros(shape))
             result["teacher_action"] = torch.cat(actions)
             result["teacher_valid"] = torch.cat(masks)
-        result["initial_hidden"] = self.initial_hidden[ids]
+        result["initial_hidden"] = self.hidden_starts[0][ids]
         result["burn_in"] = self.burn_in
-        self.clear()
+        if self.update_interval is None:
+            self.clear()
+        else:
+            self.rollouts_since_update = 0
         return result
 
-    def _sample(self):
+    def _sample(self, parts):
         # Balance groups without discarding the remaining slots when a group
         # is empty or rare. Within each group prefer observable rear labels.
-        last = self.fragments[-1]
+        last = parts[-1]
         n = last["done"].shape[1]
-        commands = torch.cat([part["actor"][..., 6] for part in self.fragments])
+        commands = torch.cat([part["actor"][..., 6] for part in parts])
         backward = commands.lt(0).any(0)
         hold = commands.eq(0).any(0)
         motion = torch.where(backward, 2, hold.long())
@@ -76,7 +92,7 @@ class AuxiliarySequences:
         strata = 3 * terrain + motion
         visible = torch.zeros(n)
         skip = self.burn_in
-        for part in self.fragments:
+        for part in parts:
             visible += (part["rear_valid"][skip:] & part["rear_covered"][skip:]).sum((0, 2))
             skip = max(0, skip - len(part["done"]))
         weights = (visible + 1).sqrt()

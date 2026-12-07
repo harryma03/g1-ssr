@@ -7,11 +7,12 @@ class CameraCoverage:
     resolution = 0.10
     width = 100
 
-    def __init__(self, env):
+    def __init__(self, env, *, track_current=False):
         self.env = env
         self.seen = torch.zeros(
             (env.num_envs, self.width * self.width), dtype=torch.bool, device=env.device
         )
+        self.current = torch.zeros_like(self.seen) if track_current else None
         self.rows = torch.arange(env.num_envs, device=env.device)[:, None]
 
     def cells(self, xy):
@@ -34,14 +35,20 @@ class CameraCoverage:
         cells, inside = self.cells(xy)
         keep = valid & inside
         rows = self.rows.expand_as(cells)
-        self.seen[rows[keep], cells[keep]] = True
+        rows, cells = rows[keep], cells[keep]
+        self.seen[rows, cells] = True
+        if self.current is not None:
+            self.current.zero_()
+            self.current[rows, cells] = True
 
-    def query(self, xy):
+    def query(self, xy, *, current=False):
         cells, inside = self.cells(xy)
-        return self.seen.gather(1, cells) & inside
+        return (self.current if current else self.seen).gather(1, cells) & inside
 
     def reset(self, done):
         self.seen[done] = False
+        if self.current is not None:
+            self.current[done] = False
 
 
 def masked_mean(value, mask):
@@ -61,15 +68,27 @@ def memory_loss(prediction, student, batch, ids, cfg, steps=slice(None)):
             (student - batch["teacher_action"][steps, ids]).square().mean(-1),
             batch["teacher_valid"][steps, ids],
         )
-    return cfg.rear_map_coef * reconstruction + cfg.teacher_coef * consistency, {
+    metrics = {
         "rear_map_loss": reconstruction,
         "forward_teacher_consistency": consistency,
         "rear_map_rmse_forward": masked_mean(error, mask & ~backward).sqrt(),
         "rear_map_rmse_backward": masked_mean(error, mask & backward).sqrt(),
     }
+    if getattr(cfg, "unified_terrain", False):
+        from .config import TERRAIN_SHAPE
+        front = torch.arange(TERRAIN_SHAPE[0], device=target.device).repeat_interleave(TERRAIN_SHAPE[1]) >= 9
+        current = batch["terrain_current"][steps, ids]
+        metrics.update(
+            terrain_reconstruction_loss=reconstruction,
+            front_map_rmse=masked_mean(error, mask & front).sqrt(),
+            rear_map_rmse=masked_mean(error, mask & ~front).sqrt(),
+            history_visible_rear_map_rmse=masked_mean(error, mask & ~front & ~current).sqrt(),
+            terrain_current_fraction=(batch["rear_valid"][steps, ids] & current).float().mean(),
+        )
+    return cfg.rear_map_coef * reconstruction + cfg.teacher_coef * consistency, metrics
 
 
-def edge_totals(prediction, target, mask, shape, *, per_sample=False):
+def edge_totals(prediction, target, mask, shape, *, per_sample=False, length=1.8):
     """Symmetric nearest-edge error in longitudinal slices, with missed-edge penalty."""
     def edges(values):
         dz = values.unflatten(-1, shape).diff(dim=-2)
@@ -91,7 +110,7 @@ def edge_totals(prediction, target, mask, shape, *, per_sample=False):
     def directed(source, source_sign, destination, destination_sign):
         positive = nearest(destination & (destination_sign > 0))
         negative = nearest(destination & (destination_sign < 0))
-        distance = torch.where(source_sign > 0, positive, negative) * (1.8 / n)
+        distance = torch.where(source_sign > 0, positive, negative) * (length / n)
         return torch.where(source, distance, 0).sum((-1, -2))
 
     error = directed(actual, actual_sign, predicted, predicted_sign)

@@ -24,6 +24,9 @@ def parse_args(argv=None):
     parser.add_argument("--memory-sequences-per-update", type=int)
     parser.add_argument("--memory-micro-batch", type=int)
     parser.add_argument("--memory-burn-in-steps", type=int)
+    parser.add_argument("--memory-update-interval", type=int, help="auxiliary update interval in PPO rollouts")
+    parser.add_argument("--legacy-training", action="store_true",
+                        help="use the previous base/rear-map architecture for a scratch baseline")
     parser.add_argument("--episode-length-s", type=float)
     parser.add_argument("--gru-hidden-dim", type=int)
     parser.add_argument("--rear-latent-dim", type=int)
@@ -69,6 +72,17 @@ def parse_args(argv=None):
 def training_config(args, config_type, resume=None):
     cfg = config_type.from_task(TASK)
     agent = cfg.agent
+    unified = (resume["ssr_config"].get("unified_terrain", False) if resume is not None
+               else args.mode == "scratch" and not args.legacy_training)
+    if unified:
+        from instinct_mj.rl.stairs_ssr.config import TERRAIN_SHAPE
+        from instinct_mj.tasks.stairs.config.g1.bidirectional_ssr_cfg import configure_unified_training
+
+        configure_unified_training(cfg.env)
+        agent.ppo_rollout_steps = 32
+        agent.memory_micro_batch = 8
+        agent.ssr = replace(agent.ssr, unified_terrain=True, rear_map_shape=TERRAIN_SHAPE,
+                            amp_num_groups=3, tbptt_steps=128)
     if resume is not None:
         agent.ssr = type(agent.ssr)(**resume["ssr_config"])
         agent.bidirectional_curriculum = type(agent.bidirectional_curriculum)(
@@ -80,7 +94,7 @@ def training_config(args, config_type, resume=None):
     agent.ssr_mode = args.mode
     memory_options = (
         "ppo_rollout_steps", "memory_sequence_length", "memory_sequences_per_update",
-        "memory_micro_batch", "memory_burn_in_steps",
+        "memory_micro_batch", "memory_burn_in_steps", "memory_update_interval",
     )
     for key in memory_options:
         value = getattr(args, key, None)
@@ -115,6 +129,10 @@ def training_config(args, config_type, resume=None):
         value = getattr(args, key)
         if value is not None:
             updates[key] = value
+    if unified:
+        if args.rear_map_shape is not None and tuple(args.rear_map_shape) != TERRAIN_SHAPE:
+            raise ValueError("Unified training requires a 22 x 11 terrain map")
+        updates["tbptt_steps"] = agent.memory_sequence_length
     agent.ssr = replace(agent.ssr, **updates)
     num_envs = args.num_envs or (resume or {}).get("num_envs", DEFAULT_NUM_ENVS)
     return replace(cfg, num_envs=num_envs, device=args.device)

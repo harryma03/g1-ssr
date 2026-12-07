@@ -22,7 +22,7 @@ def mlp(ni, hidden, no, activation=nn.ELU):
 
 
 class Perception(nn.Module):
-    def __init__(self, mirror, hidden_dim=256, rear_dim=0, rear_shape=(19, 11)):
+    def __init__(self, mirror, hidden_dim=256, rear_dim=0, rear_shape=(19, 11), unified_terrain=False):
         super().__init__()
         pi = torch.cat([mirror.proprio_index + k * 96 for k in range(8)])
         ps = mirror.proprio_sign.repeat(8)
@@ -38,13 +38,14 @@ class Perception(nn.Module):
             nn.Flatten(),
         )
         self.hidden_dim = hidden_dim
+        self.unified_terrain = unified_terrain
         self.gru = EquivariantGRU(hidden_dim, input_size=256)
         self.fusion = equivariant_mlp(hidden_dim, (512, 256, 128), 48)
         if rear_dim:
             self.rear_head = EquivariantLinear(hidden_dim, rear_dim)
             rear_index = torch.arange(rear_shape[0] * rear_shape[1]).reshape(rear_shape)
             self.rear_decoder = equivariant_mlp(
-                rear_dim, (128, 256), rear_index.numel(),
+                rear_dim + (16 if unified_terrain else 0), (128, 256), rear_index.numel(),
                 output_index=rear_index.flip(-1).flatten(),
             )
         self.foot_head = EquivariantLinear(48, 16)
@@ -62,7 +63,8 @@ class Perception(nn.Module):
         )
         hb = torch.arange(180).reshape(18, 10).flip(-1).flatten()
         hf = torch.arange(100).reshape(2, 10, 5).flip((0, 2)).flatten()
-        self.base_decoder = equivariant_mlp(16, (128, 256), 180, output_index=hb)
+        if not unified_terrain:
+            self.base_decoder = equivariant_mlp(16, (128, 256), 180, output_index=hb)
         self.foot_decoder = equivariant_mlp(16, (128, 256), 100, output_index=hf)
         self.next_decoder = equivariant_mlp(
             16,
@@ -71,6 +73,13 @@ class Perception(nn.Module):
             output_index=mirror.proprio_index,
             output_sign=mirror.proprio_sign,
         )
+
+    def decode_terrain(self, hidden):
+        terrain = self.rear_head(hidden)
+        if self.unified_terrain:
+            base = self.base_head(self.fusion(hidden))
+            terrain = paired_concat(base, terrain)
+        return self.rear_decoder(terrain)
 
     def _encode(self, history, depth):
         return paired_concat(self.proprio(history.flatten(-2)), self.depth(depth))
@@ -96,6 +105,8 @@ class Perception(nn.Module):
     def recurrent_sequence(self, history, depth, hidden, reset_before):
         t, n = history.shape[:2]
         features = self._encode(history.flatten(0, 1), depth.flatten(0, 1)).unflatten(0, (t, n))
+        if self.unified_terrain:
+            return self.gru.forward_sequence(features, hidden, reset_before)
         states = []
         for inputs, reset in zip(features.unbind(), reset_before.unbind()):
             hidden = self.gru(inputs, hidden.masked_fill(reset[:, None], 0))
@@ -111,9 +122,6 @@ class Perception(nn.Module):
             return error.sum() / mask.sum().clamp_min(1)
 
         losses = {
-            "base_map": masked_mse(
-                self.base_decoder(zb), target["hb"], target["hb_valid"]
-            ),
             "foot_map": masked_mse(
                 self.foot_decoder(zf), target["hf"], target["hf_valid"]
             ),
@@ -125,8 +133,10 @@ class Perception(nn.Module):
             "velocity": (velocity - target["velocity"]).square().mean(),
             "vae_kl": 0.5 * (mu.square() + logvar.exp() - 1 - logvar).sum(-1).mean(),
         }
+        if not self.unified_terrain:
+            losses["base_map"] = masked_mse(self.base_decoder(zb), target["hb"], target["hb_valid"])
         total = (
-            cfg.base_map_coef * losses["base_map"]
+            cfg.base_map_coef * losses.get("base_map", 0)
             + cfg.foot_map_coef * losses["foot_map"]
             + cfg.next_proprio_coef * losses["next_proprio"]
             + cfg.velocity_coef * losses["velocity"]
@@ -136,24 +146,28 @@ class Perception(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, initial_std=0.6, num_experts: int = 2, rear_dim=0):
+    def __init__(self, initial_std=0.6, num_experts: int = 2, rear_dim=0, critic_dim=399, unified_terrain=False):
         super().__init__()
         # 2 experts (user directive 2026-11-17; the paper's Table 8 uses 5). Fewer experts mean the
         # gate has to commit earlier instead of leaving one expert with ~63% of the weight.
+        actor_dim = 147 + rear_dim if unified_terrain else 147
+        self.unified_terrain = unified_terrain
         self.experts = nn.ModuleList(
-            [mlp(147, (1024, 512, 128), 29) for _ in range(num_experts)]
+            [mlp(actor_dim, (1024, 512, 128), 29) for _ in range(num_experts)]
         )
-        self.gate = mlp(147, (128,), num_experts)
-        self.critics = nn.ModuleList([mlp(399, (512, 256, 128), 1) for _ in range(3)])
+        self.gate = mlp(actor_dim, (128,), num_experts)
+        self.critics = nn.ModuleList([mlp(critic_dim, (512, 256, 128), 1) for _ in range(3)])
         self.log_std = nn.Parameter(
             torch.full((29,), float(torch.tensor(initial_std).log()))
         )
-        if rear_dim:
+        if rear_dim and not unified_terrain:
             self.residual = mlp(147 + rear_dim, (256, 128), 29)
             nn.init.zeros_(self.residual[-1].weight)
             nn.init.zeros_(self.residual[-1].bias)
 
     def forward(self, x):
+        if self.unified_terrain:
+            return self.forward_original(x)
         original = x[..., :147]
         mean = self.forward_original(original)
         if hasattr(self, "residual"):
@@ -174,9 +188,9 @@ class ActorCritic(nn.Module):
 
 
 class FootholdModel(nn.Module):
-    def __init__(self, sigma_min=0.01, sigma_max=0.5):
+    def __init__(self, sigma_min=0.01, sigma_max=0.5, critic_dim=399):
         super().__init__()
-        self.net = mlp(399 + 29, (256, 128), 6)
+        self.net = mlp(critic_dim + 29, (256, 128), 6)
         self.sigma_min, self.sigma_max = sigma_min, sigma_max
 
     def forward(self, state, action):

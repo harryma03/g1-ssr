@@ -9,7 +9,9 @@ class ContactTargets:
     def __init__(self, num_envs, cfg, device):
         self.cfg, self.device = cfg, device
         h, n = cfg.contact_horizon, num_envs
-        self.queries = torch.zeros(h, n, 428, device=device)
+        self.state_dim = getattr(cfg, "critic_dim", 399)
+        self.query_dim = self.state_dim + 29
+        self.queries = torch.zeros(h, n, self.query_dim, device=device)
         self.origins = torch.zeros(h, n, 2, device=device)
         self.yaws = torch.zeros(h, n, device=device)
         self.pending = torch.zeros(h, n, 2, device=device, dtype=torch.bool)
@@ -17,7 +19,7 @@ class ContactTargets:
         self.first_position = torch.zeros(n, 2, 2, device=device)
         self.slot = 0
         self.seen = 0
-        self.replay = torch.zeros(cfg.foothold_replay_size, 431, device=device)
+        self.replay = torch.zeros(cfg.foothold_replay_size, self.query_dim + 3, device=device)
         self.size = 0
         self.cursor = 0
 
@@ -67,7 +69,8 @@ class ContactTargets:
             return None
         ids = torch.randint(self.size, (min(batch, self.size),), device=self.device)
         x = self.replay[ids]
-        return x[:, :399], x[:, 399:428], x[:, 428].long(), x[:, 429:431]
+        q = self.query_dim
+        return x[:, :self.state_dim], x[:, self.state_dim:q], x[:, q].long(), x[:, q + 1:]
 
     def state_dict(self):
         # Pending queries are deliberately excluded: simulator trajectories are not restored.

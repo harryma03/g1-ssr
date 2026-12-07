@@ -11,6 +11,10 @@ class BidirectionalCurriculumCfg:
     min_episodes: int = 32
     success: float = 0.85
     fall: float = 0.10
+    max_tracking_error: float = 0.2
+    forward_velocity_range: tuple[float, float] = (0.3, 0.7)
+    backward_velocity_range: tuple[float, float] = (-0.35, -0.15)
+    hold_duration_range: tuple[float, float] = (0.0, 1.0)
     rmse: float = 0.05
     edge_error: float = 0.10
     forward_retention: float = 0.95
@@ -31,6 +35,14 @@ class BidirectionalCurriculumCfg:
             raise ValueError("forward_eval_envs must be a positive multiple of three")
         if not all(0 < x <= 1 for x in (self.forward_success, self.flat_reverse_success)):
             raise ValueError("Forward and flat reverse thresholds must be in (0, 1]")
+        self.forward_velocity_range = tuple(self.forward_velocity_range)
+        self.backward_velocity_range = tuple(self.backward_velocity_range)
+        self.hold_duration_range = tuple(self.hold_duration_range)
+        f0, f1 = self.forward_velocity_range
+        b0, b1 = self.backward_velocity_range
+        h0, h1 = self.hold_duration_range
+        if not (0 < f0 <= f1 and b0 <= b1 < 0 and 0 <= h0 <= h1):
+            raise ValueError("Expected positive forward, negative backward and nonnegative hold ranges")
         self.forward_ratios = tuple(self.forward_ratios)
         self.backward_speeds = tuple(self.backward_speeds)
         self.hold_max_s = tuple(self.hold_max_s)
@@ -48,6 +60,7 @@ class BidirectionalCurriculumManager:
     # Stage 2 covers one and two treads. Stage 3 covers three through five.
     def __init__(self, cfg):
         self.cfg = cfg
+        self.unified = False
         self.difficulty = -1
         self.windows = deque(maxlen=cfg.window_size)
         self.bad_windows = 0
@@ -62,6 +75,8 @@ class BidirectionalCurriculumManager:
 
     @property
     def forward_only_ratio(self):
+        if self.unified:
+            return 0.30
         return 1.0 if self.stage == 0 else self.cfg.forward_ratios[self.stage - 1]
 
     @property
@@ -76,6 +91,15 @@ class BidirectionalCurriculumManager:
         if len(self.windows) < cfg.window_size:
             return False
         mean = {key: fmean(w[key] for w in self.windows) for key in sample}
+        if self.unified:
+            eligible = (mean["round_trip"] >= cfg.success and mean["fall"] <= cfg.fall
+                        and mean["tracking"] <= cfg.max_tracking_error)
+            old = self.difficulty
+            if eligible:
+                self.difficulty = min(old + 1, 6)
+            if self.difficulty != old:
+                self.windows.clear()
+            return self.difficulty != old
         forward_ready = mean["forward"] >= cfg.forward_success and sample["forward"] >= cfg.forward_success
         if self.stage == 0:
             eligible = forward_ready

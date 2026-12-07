@@ -17,6 +17,12 @@ ACTION_DIM = 29
 LATENT_DIM = 48
 ACTOR_DIM = 147
 CRITIC_DIM = 399
+TERRAIN_X_RANGE = (-0.9, 1.2)
+TERRAIN_Y_RANGE = (-0.5, 0.5)
+TERRAIN_RESOLUTION = 0.10
+TERRAIN_SHAPE = (22, 11)
+TERRAIN_DIM = 242
+UNIFIED_CRITIC_DIM = 119 + TERRAIN_DIM + 100
 AMP_FRAME_DIM = 138  # 13 bodies x (3 pos + 6 ori) + 7 leg bodies x 3 lin vel
 AMP_HISTORY = 2      # (s_t, s_t+1) state pair
 TERRAINS = ("flat", "stairs_up", "stairs_down")
@@ -103,6 +109,7 @@ def agent_cfg():
 
 @dataclass
 class BidirectionalSSRConfig(SSRConfig):
+    unified_terrain: bool = False
     gru_hidden_dim: int = 256
     rear_latent_dim: int = 32
     rear_map_shape: tuple[int, int] = (19, 11)
@@ -118,6 +125,8 @@ class BidirectionalSSRConfig(SSRConfig):
 
     def __post_init__(self):
         self.rear_map_shape = tuple(self.rear_map_shape)
+        if self.unified_terrain and self.rear_map_shape != TERRAIN_SHAPE:
+            raise ValueError(f"Unified training expects terrain map shape {TERRAIN_SHAPE}")
         if any(n <= 0 or n % 2 for n in (self.gru_hidden_dim, self.rear_latent_dim)):
             raise ValueError("Equivariant hidden and rear latent widths must be positive and even")
         if len(self.rear_map_shape) != 2 or min(self.rear_map_shape) < 2:
@@ -125,6 +134,10 @@ class BidirectionalSSRConfig(SSRConfig):
         if min(self.auxiliary_env_batch, self.tbptt_steps,
                self.prediction_max_sequences, self.ppo_max_samples) < 1:
             raise ValueError("SSR sequence lengths and batch sizes must be positive")
+
+    @property
+    def critic_dim(self):
+        return UNIFIED_CRITIC_DIM if self.unified_terrain else CRITIC_DIM
 
     @property
     def prediction_env_batch(self):
@@ -148,3 +161,4 @@ class G1BidirectionalSSRRunnerCfg(G1StairsSSRRunnerCfg):
     memory_sequences_per_update: int = 512
     memory_micro_batch: int = 32
     memory_burn_in_steps: int = 16
+    memory_update_interval: int | None = None

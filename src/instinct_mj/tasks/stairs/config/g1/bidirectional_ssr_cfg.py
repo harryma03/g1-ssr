@@ -1,13 +1,15 @@
 """Task-local configuration for bidirectional G1 SSR."""
 
 from dataclasses import dataclass, fields, replace
+from pathlib import Path
 
 import numpy as np
-from mjlab.managers import EventTermCfg
+from mjlab.managers import EventTermCfg, TerminationTermCfg
 
 from instinct_mj.rl.stairs_ssr.command import (
     BidirectionalPoseVelocityCommand,
     bidirectional_terrain_curriculum,
+    route_completed,
 )
 from instinct_mj.rl.stairs_ssr.config import G1BidirectionalSSRRunnerCfg
 from instinct_mj.terrains.height_field.hf_terrains_cfg import PerlinPyramidStairsTerrainCfg
@@ -89,3 +91,13 @@ def env_cfg(play=False):
 
 def play_env_cfg():
     return env_cfg(play=True)
+
+
+def configure_unified_training(cfg):
+    """Opt in from the dedicated trainer; legacy training and play keep their contracts."""
+    cfg.observations["critic"].terms["state"].params["unified_terrain"] = True
+    cfg.terminations["route_completed"] = TerminationTermCfg(func=route_completed, time_out=True)
+    sensor = next(sensor for sensor in cfg.scene.sensors if sensor.name == "motion_reference")
+    buffer = sensor.motion_buffers["run_walk"]
+    selection = Path(buffer.filtered_motion_selection_filepath)
+    buffer.filtered_motion_selection_filepath = str(selection.with_name("stairs_bidirectional_amp_selection.yaml"))

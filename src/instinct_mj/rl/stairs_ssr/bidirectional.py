@@ -11,7 +11,7 @@ from .config import BidirectionalSSRConfig
 from .curriculum import BidirectionalCurriculumCfg, BidirectionalCurriculumManager
 from .memory import CameraCoverage, edge_totals, masked_mean
 from .runner import DeploymentPolicy, StairsSSRRunner
-from .route import FINISH, forward_style_pair
+from .route import FINISH, bidirectional_style_pair, forward_style_pair
 from .sequence_buffer import AuxiliarySequences
 from .terrain import geometry
 
@@ -42,7 +42,10 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         self.curriculum = BidirectionalCurriculumManager(
             BidirectionalCurriculumCfg(**train_cfg.get("bidirectional_curriculum", {}))
         )
-        self.coverage = CameraCoverage(self.base)
+        self.curriculum.unified = self.cfg.unified_terrain
+        if self.cfg.unified_terrain:
+            self.curriculum.difficulty = 0
+        self.coverage = CameraCoverage(self.base, track_current=self.cfg.unified_terrain)
         self.teacher_perception = None
         self.teacher_actor = None
         self.teacher_hidden = None
@@ -60,7 +63,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         self.memory_config = {
             key: train_cfg[key] for key in (
                 "ppo_rollout_steps", "memory_sequence_length", "memory_sequences_per_update",
-                "memory_micro_batch", "memory_burn_in_steps",
+                "memory_micro_batch", "memory_burn_in_steps", "memory_update_interval",
             ) if key in train_cfg
         }
         self.memory_sequences = None
@@ -75,7 +78,15 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                 raise ValueError("memory_sequence_length must be a multiple of ppo_rollout_steps")
             if not 0 <= burn_in < length or min(count, micro) < 1:
                 raise ValueError("Invalid auxiliary sequence count, microbatch, or burn-in")
-            self.memory_sequences = AuxiliarySequences(length, count, burn_in)
+            update_interval = self.memory_config.get("memory_update_interval")
+            if self.cfg.unified_terrain:
+                if self.cfg.tbptt_steps != length:
+                    raise ValueError("Unified training requires tbptt_steps == memory_sequence_length")
+                update_interval = length // self.num_steps_per_env if update_interval is None else update_interval
+                if update_interval < 1:
+                    raise ValueError("memory_update_interval must be positive")
+                length += burn_in
+            self.memory_sequences = AuxiliarySequences(length, count, burn_in, update_interval=update_interval)
             self.schedule_reference_steps = 128
             self.alg.memory_micro_batch = micro
             batches = max(1, math.ceil(self.cfg.mini_batches * self.num_steps_per_env / 128))
@@ -97,6 +108,8 @@ class BidirectionalSSRRunner(StairsSSRRunner):
     def _apply_freeze(self):
         # Stage 0 learns the full forward policy. Negative commands activate the
         # residual only after promotion, and the frozen teacher is a separate copy.
+        if self.cfg.unified_terrain:
+            return
         self.alg.actor_critic.residual.requires_grad_(self.curriculum.stage >= 1)
         _, original = self.alg.optimizers["prediction"].param_groups
         original["lr"] = self.cfg.learning_rate * (
@@ -140,6 +153,8 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         if self.mode is not None and self.mode != mode:
             raise ValueError(f"Mode {self.mode} cannot load a {mode} checkpoint")
         self.mode = mode
+        if state.get("ssr_config", {}).get("unified_terrain", False) != self.cfg.unified_terrain:
+            raise ValueError("Checkpoint and training terrain architectures differ")
         if state["joint_names"] != self.joint_names:
             raise ValueError("Checkpoint G1 joint ordering differs")
         restore = load_optimizer and self.log_dir is not None
@@ -247,9 +262,13 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                   f"in groups of up to {self.cfg.prediction_env_batch}", flush=True)
         else:
             count = min(self.memory_sequences.sample_count, self.env.num_envs)
-            print(f"[SSR] Prediction samples {count} sequences every "
-                  f"{self.memory_sequences.length} control steps "
-                  f"in groups of up to {self.alg.memory_micro_batch}", flush=True)
+            first = math.ceil(self.memory_sequences.length / self.num_steps_per_env)
+            interval = self.memory_sequences.update_interval or first
+            print(f"[SSR] Prediction samples {count} sequences in groups of {self.alg.memory_micro_batch} "
+                  f"with {self.memory_sequences.burn_in} burn-in and "
+                  f"{self.memory_sequences.length - self.memory_sequences.burn_in} training steps. "
+                  f"First eligible after {max(first, interval)} rollouts, then every {interval}.",
+                  flush=True)
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         try:
@@ -334,7 +353,12 @@ class BidirectionalSSRRunner(StairsSSRRunner):
     def rollout_labels(self, obs, data, hidden):
         geom = geometry(self.base)
         self.coverage.observe(geom)
-        rear, valid, xy = geom.rear_labels(data["root"], data["yaw"], self.cfg.rear_map_shape)
+        if self.cfg.unified_terrain:
+            rear, valid, xy = geom.local_map(data["root"], data["yaw"])
+            current = {"terrain_current": self.coverage.query(xy, current=True)}
+        else:
+            rear, valid, xy = geom.rear_labels(data["root"], data["yaw"], self.cfg.rear_map_shape)
+            current = {}
         covered = self.coverage.query(xy)
         history, depth = self.alg.inputs(obs)
         forward = history[:, -1, 6] > 0
@@ -344,28 +368,42 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             teacher_action = self.teacher_features(history, depth)
             teacher_valid = self.teacher_ready & forward
             teacher["teacher_action"] = teacher_action
-        prediction = self.alg.perception.rear_decoder(self.alg.perception.rear_head(hidden))
+        prediction = self.alg.perception.decode_terrain(hidden)
         style = forward_style_pair(history[:, -2, 6], history[:, -1, 6])
+        if self.cfg.unified_terrain:
+            style = bidirectional_style_pair(
+                history[:, -2, 6], history[:, -1, 6], data["groups"] == 2,
+                self._observations["amp_valid"].flatten().bool(),
+            )
         backwards = history[:, -1, 6] < 0
         forward_only = self.command.forward_only
         eligible = (~forward_only) & (self.command.difficulty == self.curriculum.difficulty)
         eligible &= self.command.steps == self.curriculum.backward_steps
         sequence = {"terrain_class": self.command.column.clone()} if self.memory_sequences is not None else {}
         return {
-            **sequence,
+            **sequence, **current,
             "rear": rear.to(torch.float16), "rear_valid": valid, "rear_covered": covered,
             **teacher, "teacher_valid": teacher_valid,
             "style_mask": style, "memory_prediction": prediction.to(torch.float16),
             "memory_eligible": eligible, "backward": backwards,
             "hidden_norm": hidden.norm(dim=-1).mean(),
             "forward_only_ratio": forward_only.float().mean(),
+            **({"amp_flat": data["groups"] == 2} if self.cfg.unified_terrain else {}),
         }
 
     def complete_rollout_labels(self, labels, terminal, done, style_reward):
         history = terminal["proprio_history"].reshape(self.env.num_envs, 8, 96)
         next_forward = history[:, -1, 6] > 0
-        labels["style_mask"] &= next_forward
         labels["next_style_mask"] = forward_style_pair(history[:, -2, 6], history[:, -1, 6])
+        if self.cfg.unified_terrain:
+            next_backward = history[:, -1, 6] < 0
+            flat = labels.pop("amp_flat")
+            labels["next_style_mask"] = bidirectional_style_pair(
+                history[:, -2, 6], history[:, -1, 6], flat, terminal["amp_valid"],
+            )
+            labels["style_mask"] &= torch.where(labels["backward"], flat & next_backward, next_forward)
+        else:
+            labels["style_mask"] &= next_forward
         style_reward.mul_(labels["style_mask"])
         self.coverage.reset(done)
         if self.teacher_hidden is not None:
@@ -374,7 +412,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         for name in ("phase", "progress", "furthest", "lateral", "treads_out", "treads_back",
                      "steps", "edge_direction", "forward_only"):
             labels["route_" + name] = terminal["route_" + name]
-        labels["fall"] = terminal["terminated"]
+        labels["fall"] = terminal["terminated"] & ~terminal.get("route_completed", torch.zeros_like(done))
 
     def rollout_step(self, obs, critic_obs):
         next_obs, next_critic, record = super().rollout_step(obs, critic_obs)
@@ -426,6 +464,7 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             "Tracking/backward_velocity_error": masked_mean(
                 (batch["actor"][..., 6] - batch["state"][..., 96]).abs(), batch["backward"]
             ).item(),
+            "Tracking/backward_fraction": batch["backward"].float().mean().item(),
             "Tracking/forward_velocity_error": masked_mean(
                 (batch["actor"][..., 6] - batch["state"][..., 96]).abs(),
                 batch["actor"][..., 6] > 0,
@@ -450,6 +489,8 @@ class BidirectionalSSRRunner(StairsSSRRunner):
             metrics["Success/" + direction] = masked_mean(passed.float(), stairs & route).item()
         totals = {
             "episodes": int(eligible.sum()),
+            "tracking": float(((batch["actor"][..., 6] - batch["state"][..., 96]).abs() * batch["backward"]).sum()),
+            "tracking_frames": int(batch["backward"].sum()),
             "successful": int((success & eligible).sum()),
             "falls": int((batch["fall"] & eligible).sum()),
             "squares": 0.0, "pixels": 0, "edge_sum": 0.0, "edges": 0,
@@ -470,7 +511,10 @@ class BidirectionalSSRRunner(StairsSSRRunner):
                 prediction = predictions[sl][active].float()
                 target = targets[sl][active].float()
                 mask = valid[active]
-                errors, edges = edge_totals(prediction, target, mask, cfg.rear_map_shape, per_sample=True)
+                errors, edges = edge_totals(
+                    prediction, target, mask, cfg.rear_map_shape, per_sample=True,
+                    length=2.1 if cfg.unified_terrain else 1.8,
+                )
                 squares = torch.where(mask, (prediction - target).square(), 0).sum(-1)
                 curriculum_rows = memory_eligible[sl][active]
                 memory_stats[1] += squares.sum()
@@ -497,6 +541,21 @@ class BidirectionalSSRRunner(StairsSSRRunner):
         current = self.schedule_iteration(self.current_learning_iteration - 1)
         previous = self.schedule_iteration(self.current_learning_iteration - 2)
         if current // manager.cfg.evaluation_interval == previous // manager.cfg.evaluation_interval:
+            return
+        if self.cfg.unified_terrain:
+            total = self.window_totals
+            count = total["episodes"]
+            if count < manager.cfg.min_episodes:
+                return
+            result = {
+                "episodes": count,
+                "round_trip": total["successful"] / count,
+                "fall": total["falls"] / count,
+                "tracking": total["tracking"] / max(1, total["tracking_frames"]),
+            }
+            self.window_totals = {}
+            if manager.update(result):
+                print(f"[SSR] route level {manager.difficulty} {result}", flush=True)
             return
         forward, baseline = self.evaluate_forward()
         metrics["Evaluation/forward_success"] = forward

@@ -3,6 +3,8 @@
 import torch
 from torch import nn
 
+from .config import TERRAIN_SHAPE, UNIFIED_CRITIC_DIM
+
 
 def swap_index(n):
     assert n % 2 == 0
@@ -82,8 +84,9 @@ class Mirror(nn.Module):
     def critic(self, x):
         # [prop, v, feet_v(L,R), contact(L,R), hands(L,R), feet(L,R), Hb[x,y], Hf[L,R,x,y]]
         pair = lambda y: self.polar(y.reshape(*y.shape[:-1], 2, 3).flip(-2)).flatten(-2)
-        hb = x[..., 119:299].reshape(*x.shape[:-1], 18, 10).flip(-1).flatten(-2)
-        hf = x[..., 299:399].reshape(*x.shape[:-1], 2, 10, 5).flip((-3, -1)).flatten(-3)
+        shape = TERRAIN_SHAPE if x.shape[-1] == UNIFIED_CRITIC_DIM else (18, 10)
+        hb = x[..., 119:-100].unflatten(-1, shape).flip(-1).flatten(-2)
+        hf = x[..., -100:].unflatten(-1, (2, 10, 5)).flip((-3, -1)).flatten(-3)
         return torch.cat(
             (
                 self.proprio(x[..., :96]),
@@ -130,11 +133,14 @@ class EquivariantLinear(nn.Module):
             "so", torch.ones(no) if output_sign is None else output_sign.clone()
         )
 
-    def forward(self, x):
+    def projected_parameters(self):
         w, b = self.linear.weight, self.linear.bias
         w = (w + w[self.oi][:, self.ii] * self.so[:, None] * self.si[None, :]) * 0.5
         b = (b + b[self.oi] * self.so) * 0.5
-        return nn.functional.linear(x, w, b)
+        return w, b
+
+    def forward(self, x):
+        return nn.functional.linear(x, *self.projected_parameters())
 
 
 def equivariant_mlp(
@@ -184,8 +190,23 @@ class EquivariantGRU(nn.Module):
         self.h_proj = EquivariantLinear(size, 3 * size, output_index=gates)
 
     def forward(self, x, h):
-        xr, xz, xn = self.x_proj(x).chunk(3, -1)
-        hr, hz, hn = self.h_proj(h).chunk(3, -1)
+        return self._transition(self.x_proj(x), self.h_proj(h), h)
+
+    @staticmethod
+    def _transition(inputs, recurrent, h):
+        xr, xz, xn = inputs.chunk(3, -1)
+        hr, hz, hn = recurrent.chunk(3, -1)
         r, z = torch.sigmoid(xr + hr), torch.sigmoid(xz + hz)
         n = torch.tanh(xn + r * hn)
         return (1 - z) * n + z * h
+
+    def forward_sequence(self, inputs, hidden, reset_before):
+        projected = self.x_proj(inputs)
+        recurrent_parameters = self.h_proj.projected_parameters()
+        states = []
+        for features, reset in zip(projected.unbind(), reset_before.unbind()):
+            hidden = hidden.masked_fill(reset[:, None], 0)
+            recurrent = nn.functional.linear(hidden, *recurrent_parameters)
+            hidden = self._transition(features, recurrent, hidden)
+            states.append(hidden)
+        return torch.stack(states)
